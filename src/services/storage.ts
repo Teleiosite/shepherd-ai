@@ -54,7 +54,7 @@ export const storage = {
     if (!token) return [];
 
     try {
-      const response = await fetch(`${BACKEND_URL}/api/contacts`, {
+      const response = await fetch(`${BACKEND_URL}/api/contacts?limit=1000`, {
         headers: { 'Authorization': `Bearer ${token}` }
       });
 
@@ -265,7 +265,7 @@ export const storage = {
     if (!token) return [];
 
     try {
-      const response = await fetch(`${BACKEND_URL}/api/messages`, {
+      const response = await fetch(`${BACKEND_URL}/api/messages?limit=500`, {
         headers: { 'Authorization': `Bearer ${token}` }
       });
 

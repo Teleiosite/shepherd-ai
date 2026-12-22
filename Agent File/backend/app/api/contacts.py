@@ -14,13 +14,14 @@ router = APIRouter()
 @router.get("/", response_model=List[ContactResponse])
 async def list_contacts(
     skip: int = 0,
-    limit: int = 100,
+    limit: int = 1000,
     category: Optional[str] = None,
     search: Optional[str] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user)
 ):
-    """List contacts for the current user's organization."""
+    """List contacts for the current user's organization, newest/most recently active first."""
+    from sqlalchemy import desc
     query = db.query(Contact).filter(Contact.organization_id == current_user.organization_id)
     
     if category:
@@ -34,7 +35,10 @@ async def list_contacts(
             (Contact.email.ilike(search_term))
         )
         
-    contacts = query.offset(skip).limit(limit).all()
+    contacts = query.order_by(
+        desc(Contact.updated_at),
+        desc(Contact.created_at)
+    ).offset(skip).limit(limit).all()
     return [ContactResponse.model_validate(c) for c in contacts]
 
 
