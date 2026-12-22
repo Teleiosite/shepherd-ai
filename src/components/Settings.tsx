@@ -246,6 +246,14 @@ const Settings: React.FC<SettingsProps> = ({
                         setBusinessType?.(autoData.business_type);
                         localStorage.setItem('shepherd_business_type', autoData.business_type);
                     }
+                    if (autoData.organization_name) {
+                        setOrganizationName(autoData.organization_name);
+                        localStorage.setItem('shepherd_org_name', autoData.organization_name);
+                    }
+                    if (autoData.ai_name) {
+                        setAiName(autoData.ai_name);
+                        localStorage.setItem('shepherd_ai_name', autoData.ai_name);
+                    }
                     localStorage.setItem('shepherd_agent_enabled', String(effectiveEnabled));
                     localStorage.setItem('shepherd_agent_mode', effectiveMode);
 
@@ -664,6 +672,8 @@ const Settings: React.FC<SettingsProps> = ({
                                                 'Authorization': `Bearer ${token}`
                                             },
                                             body: JSON.stringify({
+                                                organization_name: organizationName,
+                                                ai_name: aiName,
                                                 business_type: businessType
                                             })
                                         });

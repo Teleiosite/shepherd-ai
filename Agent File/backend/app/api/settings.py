@@ -530,7 +530,7 @@ async def get_ai_autopilot_settings(
     """Get AI auto-reply and autopilot configuration for the organization"""
     result = db.execute(
         text("""
-            SELECT ai_auto_reply_enabled, ai_reply_mode, ai_reply_delay_seconds, ai_tone, ai_payment_link, ai_business_type, ai_voice_reply_mode, ai_voice_name
+            SELECT ai_auto_reply_enabled, ai_reply_mode, ai_reply_delay_seconds, ai_tone, ai_payment_link, ai_business_type, ai_voice_reply_mode, ai_voice_name, name, ai_name
             FROM organizations
             WHERE id = :org_id
         """),
@@ -546,7 +546,9 @@ async def get_ai_autopilot_settings(
             "payment_link": "",
             "business_type": "Organization",
             "voice_reply_mode": "text",
-            "voice_name": "en-NG-EzinneNeural"
+            "voice_name": "en-NG-EzinneNeural",
+            "organization_name": "",
+            "ai_name": ""
         }
 
     return {
@@ -557,7 +559,9 @@ async def get_ai_autopilot_settings(
         "payment_link": result[4] or "",
         "business_type": result[5] or "Organization",
         "voice_reply_mode": result[6] or "text",
-        "voice_name": result[7] or "en-NG-EzinneNeural"
+        "voice_name": result[7] or "en-NG-EzinneNeural",
+        "organization_name": result[8] or "",
+        "ai_name": result[9] or ""
     }
 
 
@@ -598,6 +602,15 @@ async def update_ai_autopilot_settings(
             params["business_type"] = settings_data["business_type"]
             fields.append("ai_business_type = :business_type")
 
+        org_name_val = settings_data.get("organization_name") if "organization_name" in settings_data else settings_data.get("org_name")
+        if org_name_val is not None:
+            params["organization_name"] = str(org_name_val).strip()
+            fields.append("name = :organization_name")
+
+        if "ai_name" in settings_data and settings_data["ai_name"] is not None:
+            params["ai_name"] = str(settings_data["ai_name"]).strip()
+            fields.append("ai_name = :ai_name")
+
         if "voice_reply_mode" in settings_data:
             params["voice_reply_mode"] = settings_data["voice_reply_mode"]
             fields.append("ai_voice_reply_mode = :voice_reply_mode")
@@ -614,7 +627,7 @@ async def update_ai_autopilot_settings(
         # Fetch current state to return complete updated values
         row = db.execute(
             text("""
-                SELECT ai_auto_reply_enabled, ai_reply_mode, ai_reply_delay_seconds, ai_tone, ai_payment_link, ai_business_type, ai_voice_reply_mode, ai_voice_name
+                SELECT ai_auto_reply_enabled, ai_reply_mode, ai_reply_delay_seconds, ai_tone, ai_payment_link, ai_business_type, ai_voice_reply_mode, ai_voice_name, name, ai_name
                 FROM organizations
                 WHERE id = :org_id
             """),
@@ -631,7 +644,9 @@ async def update_ai_autopilot_settings(
             "payment_link": row[4] if row else "",
             "business_type": row[5] if row else "Organization",
             "voice_reply_mode": row[6] if row else "text",
-            "voice_name": row[7] if row else "en-NG-EzinneNeural"
+            "voice_name": row[7] if row else "en-NG-EzinneNeural",
+            "organization_name": row[8] if row and row[8] else "",
+            "ai_name": row[9] if row and row[9] else ""
         }
     except Exception as e:
         db.rollback()

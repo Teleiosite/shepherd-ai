@@ -891,11 +891,12 @@ async def execute_catalog_search(
                     pass
             results = base_query.limit(5).all()
 
-        # Dynamic organization store URL fallback (no hardcoding)
+        # Dynamic organization store URL fallback (no hardcoding unless org is DeceHub)
+        org_default_url = "https://decehub.com" if "decehub" in (org.name or "").lower() else ""
         base_store_url = (
             getattr(org, "external_search_webhook_url", None) or
             getattr(org, "ai_payment_link", None) or
-            "https://decehub.com"
+            org_default_url
         ).rstrip("/")
         if not base_store_url.startswith("http"):
             base_store_url = "https://" + base_store_url if base_store_url else ""
@@ -1009,12 +1010,14 @@ Your task: Continue this flow naturally. Ask for whatever is still missing.
 
     # 4b. Fetch active catalog inventory so the AI knows real stock, brands, and prices
     catalog_inventory_lines = []
+    has_catalog_items = False
     try:
         # Fetch ALL active items for this organization — full store catalog visibility
         all_catalog_items = db.query(CatalogItem).filter(
             CatalogItem.organization_id == org_id,
             CatalogItem.is_available == True
         ).all()
+        has_catalog_items = len(all_catalog_items) > 0
 
         # Extract search keywords from incoming message
         stop_words = {"want", "need", "looking", "for", "please", "some", "like", "have", "with", "from", "the", "and", "buy", "good", "hello", "hey", "can", "you", "show", "tell", "what", "which", "are", "there"}
@@ -1073,6 +1076,41 @@ Your task: Continue this flow naturally. Ask for whatever is still missing.
     tone = org.ai_tone or "Warm, professional, and helpful. WhatsApp-friendly."
     payment_link = org.ai_payment_link or "Not configured"
 
+    is_sales_biz = any(
+        k in (biz_type or "").lower()
+        for k in ["store", "shop", "retail", "commerce", "e-commerce", "sales", "electronics", "gadget"]
+    )
+    enable_catalog_rules = has_catalog_items or is_sales_biz or bool(getattr(org, "external_search_webhook_url", None))
+
+    catalog_section = f"""CURRENT IN-STOCK INVENTORY & CATALOG:
+{catalog_inventory_str}
+
+""" if enable_catalog_rules else ""
+
+    booking_catalog_rules = """2. NEVER suggest an appointment or store visit when the customer simply wants to see products, photos, prices, or specifications in the chat!
+3. If the customer asks "show me the products", "where are they", "let me see them", "send details here", or says "yes" to seeing options, DO NOT book an appointment. Provide product details and set "type": "SEARCH_CATALOG" immediately!""" if enable_catalog_rules else """2. Do NOT suggest a store visit or product catalog unless the contact is asking for a meeting, counseling, visit, or event."""
+
+    catalog_rules_section = """
+CATALOG & INVENTORY SPECIFICATION RULES:
+1. ALWAYS check the CURRENT IN-STOCK INVENTORY listed above before responding to product inquiries.
+2. SPECIFIC IN-STOCK PRODUCT OR BRAND:
+   - If the customer asks for an item or brand that IS in our inventory:
+     * Enthusiastically confirm that we have that exact item in stock with its price and details!
+     * Set action "type": "SEARCH_CATALOG" with "query" set to the exact product title. The platform will automatically attach its visual interactive card.
+3. SPECIFIC OUT-OF-STOCK BRAND:
+   - If the customer asks for a specific brand that is GENUINELY NOT in our inventory for that category:
+     * State clearly and politely: "We do not currently have [Requested Brand] in stock, but here are our top available alternatives in store:"
+     * Mention the available alternative models and prices from CURRENT IN-STOCK INVENTORY.
+     * Set action "type": "SEARCH_CATALOG" with "query" set to the category so the platform automatically attaches the available alternative product cards!
+4. FOLLOW-UP PRODUCT INQUIRIES:
+   - If a customer asks to see products discussed previously:
+     * NEVER just chat or promise to show them later. You MUST set action "type": "SEARCH_CATALOG" with the item or category discussed so the visual cards are delivered right now!
+5. GENERIC PRODUCT REQUEST:
+   - If the customer asks generally about available products or categories:
+     * Warmly introduce the options from our inventory and set action "type": "SEARCH_CATALOG" with "query" set to the category.
+6. NEVER invent products that are not in our catalog or claim an out-of-stock brand is available.
+""" if enable_catalog_rules else ""
+
     system_prompt = f"""You are {ai_name}, the AI representative for {org_name} ({biz_type}).
 
 CURRENT CALENDAR & CLOCK CONTEXT:
@@ -1090,10 +1128,7 @@ TONE & STYLE:
 {tone}
 Write WhatsApp-appropriate messages (concise, warm, attentive, helpful, natural). Never sound like an emotionless robot. Always answer greetings, check-ins ("are you there", "hello"), and continue conversations seamlessly.
 
-CURRENT IN-STOCK INVENTORY & CATALOG:
-{catalog_inventory_str}
-
-KNOWLEDGE BASE:
+{catalog_section}KNOWLEDGE BASE:
 {kb_context}
 
 AVAILABLE FILES TO DELIVER:
@@ -1108,15 +1143,14 @@ CONVERSATION HISTORY:
 {history_text}
 
 APPOINTMENT & BOOKING RULES:
-1. ONLY initiate or confirm an appointment if the contact EXPLICITLY asks to schedule an in-person meeting, physical visit, consultation, or repair session (e.g. "I want to come to the store on Friday", "can I book a visit?").
-2. NEVER suggest an appointment or store visit when the customer simply wants to see products, photos, prices, or specifications in the chat!
-3. If the customer asks "show me the products", "where are they", "let me see them", "send details here", or says "yes" to seeing options, DO NOT book an appointment. Provide product details and set "type": "SEARCH_CATALOG" immediately!
+1. ONLY initiate or confirm an appointment if the contact EXPLICITLY asks to schedule an in-person meeting, physical visit, consultation, or session.
+{booking_catalog_rules}
 4. When a contact explicitly wants to book, find out: (1) Purpose/Topic, (2) Date, (3) Time.
 5. When the contact gives relative dates like "tomorrow", "this time tomorrow", "Friday at 2pm", ALWAYS convert:
    - "preferredDate": Exact ISO date format "{tomorrow_date_str}" (YYYY-MM-DD). NEVER return relative words.
    - "preferredTime": Standard 12-hour format "{current_time_str}" (e.g. "10:30 PM", "03:00 PM").
 6. MANDATORY CONTACT DETAILS FOR CONSULTATIONS & WEBSITE LEADS:
-   - When a user asks to book a consultation, demo, repair check, or appointment:
+   - When a user asks to book a consultation, demo, or appointment:
    - You MUST politely ask for their WhatsApp phone number or email address.
    - Do NOT confirm the booking without first obtaining their WhatsApp phone number or email address!
 
@@ -1136,26 +1170,8 @@ VOICE NOTE RULES:
   - Respond warmly and naturally (e.g. "Hey! I got your voice note, but it came through a bit muffled on my end. Could you please send it once more or drop a quick text message?").
   - NEVER say "I am unable to listen to voice notes directly in our chat" or "I cannot listen to audio" — because you normally can listen to voice notes!
   - NEVER say robotic phrases like "Thanks for your voice message, I'm here and ready to listen."
-  - Check the previous conversation history: if you were already discussing an item (e.g. chargers, cars, appointments), ask if they were referring to that!
-
-CATALOG & INVENTORY SPECIFICATION RULES:
-1. ALWAYS check the CURRENT IN-STOCK INVENTORY listed above before responding to product inquiries.
-2. SPECIFIC IN-STOCK PRODUCT OR BRAND:
-   - If the customer asks for an item or brand that IS in our inventory (e.g. "Oraimo charger" -> we have "Oraimo Compact 10W Fast Charger" for NGN 7,550; "Oraimo watch" -> we have "Oraimo Watch 2R" for NGN 51,400; "VOTWO charger" -> we have "VOTWO 35W Fast Charger" for NGN 6,000; "Foomee watch" -> we have "Foomee KM20 Smart Watch" for NGN 29,030; "PS5 controller" -> we have "SONY PlayStation DualSense Wireless Controller" for NGN 100,000):
-     * Enthusiastically confirm that we have that exact item in stock with its price and details!
-     * Set action "type": "SEARCH_CATALOG" with "query" set to the exact product title. The platform will automatically attach its visual interactive card.
-3. SPECIFIC OUT-OF-STOCK BRAND:
-   - If the customer asks for a specific brand that is GENUINELY NOT in our inventory for that category (e.g. "Samsung charger", "iPhone 15", "Google Pixel phone"):
-     * State clearly and politely: "We do not currently have [Requested Brand] in stock, but here are our top available alternatives in store:"
-     * Mention the available alternative models and prices from CURRENT IN-STOCK INVENTORY.
-     * Set action "type": "SEARCH_CATALOG" with "query" set to the category so the platform automatically attaches the available alternative product cards!
-4. FOLLOW-UP PRODUCT INQUIRIES:
-   - If a customer says "ok let have", "where are they?", "yes give me more detail", "show me the products here", "let me see", or asks to see products discussed previously:
-     * NEVER just chat or promise to show them later. You MUST set action "type": "SEARCH_CATALOG" with the item or category discussed so the visual cards are delivered right now!
-5. GENERIC PRODUCT REQUEST:
-   - If the customer asks generally (e.g. "show me your smartwatches", "do you have chargers?", "what products do you have?"):
-     * Warmly introduce the options from our inventory and set action "type": "SEARCH_CATALOG" with "query" set to the category.
-6. NEVER invent products that are not in our catalog or claim an out-of-stock brand is available.
+  - Check the previous conversation history: if you were already discussing an item or topic, ask if they were referring to that!
+{catalog_rules_section}
 
 MANDATORY OUTPUT FORMAT:
 You MUST respond with valid JSON containing "reply" and "action".
