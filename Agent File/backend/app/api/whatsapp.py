@@ -503,25 +503,30 @@ async def process_received_message(
             logger.info(f"⏭️ Skipping duplicate WhatsApp message {whatsapp_message_id} (already processed)")
             return existing_msg.contact_id, existing_msg.id
 
-    # Clean phone number
-    clean_phone = phone.replace('+', '').replace(' ', '').replace('-', '')
-    
-    # Find contact - search within resolved org first if known, then fall back globally
-    contact = None
-    if org_id:
-        contact = db.query(Contact).filter(
-            Contact.organization_id == org_id,
-            (Contact.whatsapp_id == whatsapp_id) | 
-            (Contact.phone == clean_phone) | 
-            (Contact.phone == "+" + clean_phone)
-        ).order_by(Contact.created_at.desc()).first()
+    # Clean phone number (guard against empty strings or raw JIDs)
+    raw_digits = "".join(ch for ch in (phone or "") if ch.isdigit()) if "@" not in (phone or "") else ""
+    clean_phone = raw_digits if len(raw_digits) >= 7 else (phone or "").replace('+', '').replace(' ', '').replace('-', '').strip()
 
-    if not contact:
-        contact = db.query(Contact).filter(
-            (Contact.whatsapp_id == whatsapp_id) | 
-            (Contact.phone == clean_phone) | 
-            (Contact.phone == "+" + clean_phone)
-        ).order_by(Contact.created_at.desc()).first()
+    from sqlalchemy import or_
+    contact = None
+    match_conditions = []
+    if whatsapp_id:
+        match_conditions.append(Contact.whatsapp_id == whatsapp_id)
+    if len(raw_digits) >= 7:
+        match_conditions.append(Contact.phone == raw_digits)
+        match_conditions.append(Contact.phone == "+" + raw_digits)
+
+    if match_conditions:
+        if org_id:
+            # Strictly search within the resolved organization first (no cross-org leakage)
+            contact = db.query(Contact).filter(
+                Contact.organization_id == org_id,
+                or_(*match_conditions)
+            ).order_by(Contact.created_at.desc()).first()
+        else:
+            contact = db.query(Contact).filter(
+                or_(*match_conditions)
+            ).order_by(Contact.created_at.desc()).first()
 
     if contact:
         # Route strictly to the organization that owns this contact
@@ -792,6 +797,7 @@ async def whatsapp_incoming_webhook(
             or body.get("connection_code")
         )
         is_authenticated_bridge = False
+        bridge_org_id = None
         from app.config import settings
         from app.utils.security_utils import find_user_by_connection_code
 
@@ -805,6 +811,7 @@ async def whatsapp_incoming_webhook(
                 b_user = find_user_by_connection_code(clean_secret, db)
                 if b_user:
                     is_authenticated_bridge = True
+                    bridge_org_id = b_user.organization_id
 
         if bridge_secret and not is_authenticated_bridge:
             logger.warning("Rejected bridge webhook: invalid bridge secret or connection code")
@@ -834,6 +841,7 @@ async def whatsapp_incoming_webhook(
             media_type=final_media_type,
             media_url=final_media_url,
             db=db,
+            org_id=bridge_org_id,
             whatsapp_message_id=body_msg_id
         )
         return {

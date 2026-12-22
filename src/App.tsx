@@ -849,15 +849,14 @@ function App() {
             (c as any).whatsappId && (c as any).whatsappId === incomingWhatsappId
           );
 
-          // 2. If no whatsappId match, try phone matching
-          if (!contact) {
+          // 2. If no whatsappId match, try phone matching (require >= 7 digits so empty phones like website leads never match)
+          if (!contact && incomingPhone.length >= 7) {
             contact = currentContacts.find(c => {
-              const savedPhone = c.phone.replace(/\D/g, '');
+              const savedPhone = (c.phone || '').replace(/\D/g, '');
+              if (savedPhone.length < 7) return false;
               return savedPhone === incomingPhone ||
                 savedPhone.endsWith(incomingPhone.slice(-10)) ||
-                incomingPhone.endsWith(savedPhone.slice(-10)) ||
-                savedPhone.includes(incomingPhone) ||
-                incomingPhone.includes(savedPhone);
+                incomingPhone.endsWith(savedPhone.slice(-10));
             });
           }
 
@@ -941,10 +940,11 @@ function App() {
             triggerAgentAutoReply(contact, messageData.body || '', [newLog, ...existingHistory]);
           } else {
             // Check one more time if contact already exists (avoid race condition)
-            const alreadyExists = contactsRef.current.some(c =>
-              (c as any).whatsappId === incomingWhatsappId ||
-              c.phone.replace(/\D/g, '').endsWith(incomingPhone.slice(-10))
-            );
+            const alreadyExists = contactsRef.current.some(c => {
+              if ((c as any).whatsappId && (c as any).whatsappId === incomingWhatsappId) return true;
+              const savedPhone = (c.phone || '').replace(/\D/g, '');
+              return savedPhone.length >= 7 && incomingPhone.length >= 7 && savedPhone.endsWith(incomingPhone.slice(-10));
+            });
 
             if (alreadyExists) {
               console.log('⏭️ Contact already exists, skipping creation');

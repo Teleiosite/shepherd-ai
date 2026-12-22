@@ -199,18 +199,38 @@ async function connectToWhatsApp(code) {
       if (!remoteJid || remoteJid === 'status@broadcast') continue;
       if (remoteJid.endsWith('@g.us')) continue; // skip groups
 
-      const phone = remoteJid.replace('@s.whatsapp.net', '').replace('@c.us', '');
+      // Resolve real phone number (handle @lid multi-device JIDs via remoteJidAlt / senderPn)
+      const altJid = msg.key.remoteJidAlt || msg.key.senderPn || '';
+      const rawPhoneSource = remoteJid.endsWith('@lid') && altJid ? altJid : remoteJid;
+      let phone = rawPhoneSource
+        .replace('@s.whatsapp.net', '')
+        .replace('@c.us', '')
+        .replace('@lid', '')
+        .split(':')[0]
+        .replace(/\D/g, '');
+
+      // Unwrap ephemeral / viewOnce / edited message containers
+      let msgContent = msg.message;
+      if (!msgContent) continue;
+      if (msgContent.ephemeralMessage?.message) msgContent = msgContent.ephemeralMessage.message;
+      if (msgContent.viewOnceMessage?.message) msgContent = msgContent.viewOnceMessage.message;
+      if (msgContent.viewOnceMessageV2?.message) msgContent = msgContent.viewOnceMessageV2.message;
+      if (msgContent.documentWithCaptionMessage?.message) msgContent = msgContent.documentWithCaptionMessage.message;
+      if (msgContent.editedMessage?.message) msgContent = msgContent.editedMessage.message;
+
+      // Ignore non-chat system/protocol events (history sync, deletes, key distribution, etc.)
+      if (msgContent.protocolMessage || msgContent.senderKeyDistributionMessage || msgContent.reactionMessage) {
+        continue;
+      }
+
       let body = '';
       let mediaUrl = null;
       let mediaType = null;
       let isMedia = false;
 
-      const msgContent = msg.message;
-      if (!msgContent) continue;
-
       if (msgContent.conversation) {
         body = msgContent.conversation;
-      } else if (msgContent.extendedTextMessage) {
+      } else if (msgContent.extendedTextMessage?.text) {
         body = msgContent.extendedTextMessage.text;
       } else if (msgContent.imageMessage) {
         body = msgContent.imageMessage.caption || '📷 Image';
@@ -224,17 +244,24 @@ async function connectToWhatsApp(code) {
       } else if (msgContent.documentMessage) {
         body = msgContent.documentMessage.fileName || '📄 Document';
         isMedia = true; mediaType = 'document';
+      } else if (msgContent.buttonsResponseMessage?.selectedDisplayText) {
+        body = msgContent.buttonsResponseMessage.selectedDisplayText;
+      } else if (msgContent.listResponseMessage?.title) {
+        body = msgContent.listResponseMessage.title;
+      } else if (msgContent.stickerMessage) {
+        body = '🏷️ Sticker';
       } else {
-        body = '[Message]';
+        continue; // Skip unsupported non-text control payloads instead of saving "[Message]"
       }
 
-      console.log(`[Bridge] Incoming from ${phone}: ${body.substring(0, 50)}`);
+      const replyJid = (altJid && altJid.includes('@s.whatsapp.net')) ? altJid : remoteJid;
+      console.log(`[Bridge] Incoming from ${phone || remoteJid} (jid=${remoteJid}): ${body.substring(0, 50)}`);
 
       broadcastToClients({
         type: 'incoming_message',
-        from: remoteJid,
-        phone,
-        realPhone: phone,
+        from: replyJid,
+        phone: phone || remoteJid,
+        realPhone: phone || '',
         contactName: msg.pushName || null,
         pushname: msg.pushName || null,
         body,
@@ -244,17 +271,19 @@ async function connectToWhatsApp(code) {
         timestamp: msg.messageTimestamp || Date.now() / 1000
       });
 
-      // Save to backend
+      // Save to backend (include connection_code so backend routes strictly to this user's org)
       try {
         await axios.post(`${BACKEND_URL}/api/whatsapp/webhook`, {
-          phone,
-          whatsapp_id: remoteJid,
+          phone: phone || remoteJid,
+          whatsapp_id: replyJid,
           content: body,
           contact_name: msg.pushName || null,
           pushname: msg.pushName || null,
           has_media: isMedia,
           media_type: mediaType,
-          media_url: mediaUrl
+          media_url: mediaUrl,
+          message_id: msg.key?.id || null,
+          connection_code: connectionCode || process.env.CONNECTION_CODE || null
         });
       } catch (err) {
         console.error('[Bridge] Webhook error:', err.message);
