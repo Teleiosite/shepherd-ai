@@ -220,6 +220,21 @@ async def save_all_settings(
             ai_fields.append("whatsapp_business_account_id = :biz_id")
             ai_params["biz_id"] = payload["business_account_id"]
 
+        if "whatsapp_delivery_method" in payload and payload["whatsapp_delivery_method"]:
+            method_val = str(payload["whatsapp_delivery_method"]).strip().lower()
+            if method_val in ("venom", "bridge", "wppconnect"):
+                method_val = "wppconnect"
+            elif method_val == "meta":
+                method_val = "meta"
+            ai_fields.append("whatsapp_delivery_method = :wa_delivery_method")
+            ai_params["wa_delivery_method"] = method_val
+
+        if "bridge_url" in payload and payload["bridge_url"]:
+            b_url = str(payload["bridge_url"]).strip()
+            if b_url.startswith(("http://", "https://")):
+                ai_fields.append("wppconnect_bridge_url = :bridge_url")
+                ai_params["bridge_url"] = b_url
+
         # --- 5. Execute update ---
         if ai_fields:
             sql = f"UPDATE organizations SET {', '.join(ai_fields)} WHERE id = :org_id"
@@ -469,15 +484,20 @@ async def get_bridge_config(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    """Get WPPConnect bridge configuration for user's organization"""
+    """Get WPPConnect bridge configuration and active WhatsApp delivery method for user's organization"""
     result = db.execute(
-        text("SELECT wppconnect_bridge_url FROM organizations WHERE id = :org_id"),
+        text("SELECT wppconnect_bridge_url, whatsapp_delivery_method, whatsapp_phone_id, whatsapp_access_token FROM organizations WHERE id = :org_id"),
         {"org_id": str(current_user.organization_id)}
     ).fetchone()
-    
+
+    explicit_method = (result[1] or "").strip().lower() if result and len(result) > 1 and result[1] else ""
+    has_meta = bool(result and len(result) > 3 and result[2] and result[3])
+    delivery_method = explicit_method if explicit_method in ("meta", "wppconnect") else ("meta" if has_meta else "wppconnect")
+
     return {
         "bridge_url": result[0] if result and result[0] else "http://localhost:3001",
-        "configured": bool(result and result[0])
+        "configured": bool(result and result[0]),
+        "delivery_method": delivery_method
     }
 
 

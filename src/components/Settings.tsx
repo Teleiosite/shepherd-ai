@@ -188,33 +188,40 @@ const Settings: React.FC<SettingsProps> = ({
                 }
 
                 // 2. Fetch WhatsApp Meta Config
+                let hasMetaConfigured = false;
                 const waMetaRes = await fetch(`${backendUrl}/api/settings/whatsapp-meta`, {
                     headers: { 'Authorization': `Bearer ${token}` }
                 });
                 if (waMetaRes.ok) {
                     const waData = await waMetaRes.json();
                     if (waData.configured) {
+                        hasMetaConfigured = true;
                         setWaConfig(prev => ({
                             ...prev,
-                            provider: 'meta',
                             phoneId: waData.phone_number_id || '',
                             token: waData.access_token_masked || ''
                         }));
                     }
                 }
 
-                // 3. Fetch Bridge Config
+                // 3. Fetch Bridge Config & active delivery method
                 const bridgeRes = await fetch(`${backendUrl}/api/settings/bridge-config`, {
                     headers: { 'Authorization': `Bearer ${token}` }
                 });
                 if (bridgeRes.ok) {
                     const bridgeData = await bridgeRes.json();
-                    if (bridgeData.configured) {
-                        setWaConfig(prev => ({
-                            ...prev,
-                            bridgeUrl: bridgeData.bridge_url || 'http://localhost:3001'
-                        }));
-                    }
+                    const activeProvider = bridgeData.delivery_method === 'wppconnect'
+                        ? 'venom'
+                        : bridgeData.delivery_method === 'meta'
+                        ? 'meta'
+                        : (hasMetaConfigured ? 'meta' : 'venom');
+                    setWaConfig(prev => ({
+                        ...prev,
+                        provider: activeProvider,
+                        bridgeUrl: bridgeData.bridge_url || prev.bridgeUrl || 'http://localhost:3001'
+                    }));
+                } else if (hasMetaConfigured) {
+                    setWaConfig(prev => ({ ...prev, provider: 'meta' }));
                 }
 
                 // 4. Fetch AI Autopilot Settings
@@ -387,6 +394,9 @@ const Settings: React.FC<SettingsProps> = ({
                     payment_link: paymentLink,
                     voice_reply_mode: voiceReplyMode,
                     voice_name: voiceName,
+                    // Active WhatsApp delivery method
+                    whatsapp_delivery_method: waConfig.provider === 'venom' ? 'wppconnect' : 'meta',
+                    bridge_url: waConfig.bridgeUrl || 'http://localhost:3001',
                 };
 
                 // Add WhatsApp Meta credentials if using Meta

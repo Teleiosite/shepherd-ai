@@ -54,7 +54,8 @@ def get_organization_whatsapp_config(db: Session, org_id: UUID) -> dict:
                 wppconnect_bridge_url,
                 whatsapp_phone_id,
                 whatsapp_business_account_id,
-                whatsapp_access_token
+                whatsapp_access_token,
+                whatsapp_delivery_method
             FROM organizations 
             WHERE id = :org_id
         """),
@@ -67,10 +68,16 @@ def get_organization_whatsapp_config(db: Session, org_id: UUID) -> dict:
             "bridge_url": "http://localhost:3001"
         }
     
-    # Determine delivery method based on what's configured
+    # Determine delivery method: honor explicit choice if set, otherwise infer from credentials
     has_meta = result[1] and result[3]  # Has phone_id and access_token
-    has_wppconnect = result[0]
-    
+    explicit_method = (result[4] or "").strip().lower()
+
+    if explicit_method in ("wppconnect", "venom", "bridge"):
+        return {
+            "delivery_method": "wppconnect",
+            "bridge_url": result[0] or "http://localhost:3001"
+        }
+
     if has_meta:
         return {
             "delivery_method": "meta",

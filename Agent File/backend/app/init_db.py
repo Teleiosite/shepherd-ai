@@ -127,6 +127,7 @@ def init_chat_tables():
     chat_sql = """
     -- Add AI agent settings to organizations if not present
     ALTER TABLE organizations ADD COLUMN IF NOT EXISTS wppconnect_bridge_url VARCHAR(500) DEFAULT 'http://localhost:3001';
+    ALTER TABLE organizations ADD COLUMN IF NOT EXISTS whatsapp_delivery_method VARCHAR(50);
     ALTER TABLE organizations ADD COLUMN IF NOT EXISTS ai_provider VARCHAR(50) DEFAULT 'gemini';
     ALTER TABLE organizations ADD COLUMN IF NOT EXISTS ai_api_key TEXT;
     ALTER TABLE organizations ADD COLUMN IF NOT EXISTS ai_model VARCHAR(100) DEFAULT 'gemini-2.0-flash';
