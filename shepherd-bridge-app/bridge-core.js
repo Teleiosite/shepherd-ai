@@ -176,15 +176,23 @@ async function connectToWhatsApp(code) {
         console.log('[Bridge] Pairing in progress - reconnecting for fresh QR in 1.5s...');
         bridgeStatus = 'connecting';
         setTimeout(() => connectToWhatsApp(connectionCode), 1500);
-      } else if (statusCode !== DisconnectReason.loggedOut) {
+      } else if (
+        statusCode === DisconnectReason.loggedOut ||
+        statusCode === DisconnectReason.badSession ||
+        statusCode === DisconnectReason.forbidden ||
+        reconnectAttempts >= 3
+      ) {
+        // Stale or logged-out session: clear auth state and immediately reconnect to produce a fresh QR
+        console.log('[Bridge] Session invalid/logged out. Clearing auth state and generating fresh QR...');
+        clearAuthState();
+        reconnectAttempts = 0;
+        bridgeStatus = 'connecting';
+        broadcastToClients({ type: 'status', status: 'connecting' });
+        setTimeout(() => connectToWhatsApp(connectionCode), 1500);
+      } else {
         const delay = Math.min(reconnectAttempts * 3000, 15000);
         console.log(`[Bridge] Reconnecting in ${delay}ms...`);
         setTimeout(() => connectToWhatsApp(connectionCode), delay);
-      } else {
-        console.log('[Bridge] Device was logged out. Clearing auth state...');
-        clearAuthState();
-        bridgeStatus = 'logged_out';
-        broadcastToClients({ type: 'status', status: 'logged_out' });
       }
     }
   });
