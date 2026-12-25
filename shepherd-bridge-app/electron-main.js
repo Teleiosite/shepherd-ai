@@ -274,19 +274,10 @@ ipcMain.handle('connect-bridge', async (event, connectionCode) => {
         }
 
         // Step 2: Spawn bridge process using system Node.js
-        // The bridge will auto-connect via CONNECTION_CODE in env
+        // The bridge auto-connects via CONNECTION_CODE in env
         await startBridgeProcess(connectionCode);
 
-        // Step 3: Also call /api/connect just in case
-        await new Promise(res => setTimeout(res, 1000));
-        try {
-            await axios.post('http://127.0.0.1:3001/api/connect', { code: connectionCode }, { timeout: 5000 });
-            console.log('[Main] Bridge /api/connect confirmed');
-        } catch (e) {
-            console.warn('[Main] /api/connect fallback warning:', e.message);
-        }
-
-        // Step 4: Start aggressive QR polling from main process
+        // Step 3: Start aggressive QR polling from main process immediately
         startQRPoll();
 
         return { success: true, message: 'Bridge started! Scan the QR code with WhatsApp.' };

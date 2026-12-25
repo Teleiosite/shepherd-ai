@@ -1,5 +1,5 @@
 // Shepherd AI WhatsApp Bridge - Baileys Edition (No Chrome Required)
-const { default: makeWASocket, DisconnectReason, useMultiFileAuthState, fetchLatestBaileysVersion } = require('@whiskeysockets/baileys');
+const { default: makeWASocket, DisconnectReason, useMultiFileAuthState, fetchLatestBaileysVersion, downloadMediaMessage } = require('@whiskeysockets/baileys');
 const { Boom } = require('@hapi/boom');
 const QRCode = require('qrcode');
 const express = require('express');
@@ -30,6 +30,15 @@ let bridgeStatus = 'initializing';
 let waSocket = null;
 let connectionCode = null;
 let reconnectAttempts = 0;
+let isConnecting = false;
+
+// Track message IDs sent by Shepherd AI (via /api/send or bridge-polling) so fromMe doesn't duplicate them
+const sentByBridgeIds = new Set();
+function trackSentMessageId(id) {
+  if (!id) return;
+  sentByBridgeIds.add(id);
+  setTimeout(() => sentByBridgeIds.delete(id), 120000);
+}
 
 // ─── Express ───────────────────────────────────────────────────
 const app = express();
@@ -64,54 +73,68 @@ function broadcastToClients(data) {
 
 // ─── Baileys Connection ────────────────────────────────────────
 async function connectToWhatsApp(code) {
-  connectionCode = code;
+  if (isConnecting) {
+    console.log('[Bridge] Connection already in progress, skipping duplicate connect');
+    return;
+  }
+  isConnecting = true;
+  connectionCode = code || connectionCode || process.env.CONNECTION_CODE;
   reconnectAttempts++;
   console.log(`[Bridge] Connecting to WhatsApp... (attempt ${reconnectAttempts})`);
   bridgeStatus = 'connecting';
   broadcastToClients({ type: 'status', status: 'connecting' });
 
-  if (waSocket) {
-    try {
-      waSocket.ev.removeAllListeners();
-      waSocket.end(undefined);
-    } catch (e) {}
-    waSocket = null;
-  }
-
-  // Ensure auth state directory exists
-  if (!fs.existsSync(AUTH_STATE_DIR)) {
-    fs.mkdirSync(AUTH_STATE_DIR, { recursive: true });
-  }
-
-  const { state, saveCreds } = await useMultiFileAuthState(AUTH_STATE_DIR);
-
-  let baileysVersion;
   try {
-    const fetched = await fetchLatestBaileysVersion();
-    baileysVersion = fetched.version;
-    console.log('[Bridge] Using Baileys version:', baileysVersion.join('.'));
-  } catch (e) {
-    baileysVersion = [2, 3000, 1023630996];
-    console.log('[Bridge] Using fallback Baileys version');
+    if (waSocket) {
+      try {
+        waSocket.ev.removeAllListeners();
+        waSocket.end(undefined);
+      } catch (e) {}
+      waSocket = null;
+    }
+
+    // Ensure auth state directory exists
+    if (!fs.existsSync(AUTH_STATE_DIR)) {
+      fs.mkdirSync(AUTH_STATE_DIR, { recursive: true });
+    }
+
+    const { state, saveCreds } = await useMultiFileAuthState(AUTH_STATE_DIR);
+
+    // Race version fetch with a 2.5s timeout so QR appears fast
+    let baileysVersion = [2, 3000, 1043857760];
+    try {
+      const fetched = await Promise.race([
+        fetchLatestBaileysVersion(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Version fetch timeout')), 2500))
+      ]);
+      if (fetched?.version) {
+        baileysVersion = fetched.version;
+        console.log('[Bridge] Using Baileys version:', baileysVersion.join('.'));
+      }
+    } catch (e) {
+      console.log('[Bridge] Using fast fallback Baileys version:', baileysVersion.join('.'));
+    }
+
+    // Silent logger
+    const logger = pino({ level: 'silent' });
+
+    waSocket = makeWASocket({
+      version: baileysVersion,
+      auth: state,
+      logger,
+      printQRInTerminal: false,
+      browser: ['Shepherd AI', 'Chrome', '120.0.0'],
+      connectTimeoutMs: 30000,
+      defaultQueryTimeoutMs: 30000,
+      keepAliveIntervalMs: 25000,
+      retryRequestDelayMs: 1500,
+      maxMsgRetryCount: 3,
+      markOnlineOnConnect: false,
+      syncFullHistory: false,
+    });
+  } finally {
+    isConnecting = false;
   }
-
-  // Silent logger
-  const logger = pino({ level: 'silent' });
-
-  waSocket = makeWASocket({
-    version: baileysVersion,
-    auth: state,
-    logger,
-    printQRInTerminal: false,
-    browser: ['Shepherd AI', 'Chrome', '120.0.0'],
-    connectTimeoutMs: 60000,
-    defaultQueryTimeoutMs: 60000,
-    keepAliveIntervalMs: 30000,
-    retryRequestDelayMs: 2000,
-    maxMsgRetryCount: 3,
-    markOnlineOnConnect: false,
-    syncFullHistory: false,
-  });
 
   // Save credentials on update
   waSocket.ev.on('creds.update', saveCreds);
@@ -158,7 +181,7 @@ async function connectToWhatsApp(code) {
       } catch (e) {}
 
       // Start message polling
-      polling.initPolling(waSocket, () => bridgeStatus);
+      polling.initPolling(waSocket, () => bridgeStatus, trackSentMessageId);
       polling.startPolling(connectionCode);
       console.log('[Bridge] Message polling started');
     }
@@ -197,18 +220,40 @@ async function connectToWhatsApp(code) {
     }
   });
 
-  // Incoming messages
+  // Incoming & outgoing (fromMe) messages
   waSocket.ev.on('messages.upsert', async ({ messages, type }) => {
     if (type !== 'notify') return;
 
     for (const msg of messages) {
-      if (msg.key.fromMe) continue;
       const remoteJid = msg.key.remoteJid;
       if (!remoteJid || remoteJid === 'status@broadcast') continue;
       if (remoteJid.endsWith('@g.us')) continue; // skip groups
 
-      // Resolve real phone number (handle @lid multi-device JIDs via remoteJidAlt / senderPn)
-      const altJid = msg.key.remoteJidAlt || msg.key.senderPn || '';
+      const isFromMe = Boolean(msg.key.fromMe);
+      if (isFromMe && msg.key?.id && sentByBridgeIds.has(msg.key.id)) {
+        // Already sent by Shepherd AI via bridge — skip echo
+        continue;
+      }
+
+      // Resolve real phone number (handle @lid multi-device JIDs)
+      let altJid = msg.key.remoteJidAlt || msg.key.senderPn || '';
+      if (!altJid && remoteJid.endsWith('@lid')) {
+        try {
+          if (waSocket.signalRepository?.lidMapping?.getPNForLID) {
+            const pn = await waSocket.signalRepository.lidMapping.getPNForLID(remoteJid);
+            if (pn) altJid = pn.includes('@') ? pn : `${pn}@s.whatsapp.net`;
+          }
+          if (!altJid) {
+            const lidNum = remoteJid.split('@')[0].split(':')[0];
+            const mapFile = path.join(AUTH_STATE_DIR, `lid-mapping-${lidNum}_reverse.json`);
+            if (fs.existsSync(mapFile)) {
+              const mapped = JSON.parse(fs.readFileSync(mapFile, 'utf8'));
+              if (mapped) altJid = `${String(mapped).replace(/\D/g, '')}@s.whatsapp.net`;
+            }
+          }
+        } catch (lidErr) {}
+      }
+
       const rawPhoneSource = remoteJid.endsWith('@lid') && altJid ? altJid : remoteJid;
       let phone = rawPhoneSource
         .replace('@s.whatsapp.net', '')
@@ -226,7 +271,7 @@ async function connectToWhatsApp(code) {
       if (msgContent.documentWithCaptionMessage?.message) msgContent = msgContent.documentWithCaptionMessage.message;
       if (msgContent.editedMessage?.message) msgContent = msgContent.editedMessage.message;
 
-      // Ignore non-chat system/protocol events (history sync, deletes, key distribution, etc.)
+      // Ignore non-chat system/protocol events
       if (msgContent.protocolMessage || msgContent.senderKeyDistributionMessage || msgContent.reactionMessage) {
         continue;
       }
@@ -234,6 +279,9 @@ async function connectToWhatsApp(code) {
       let body = '';
       let mediaUrl = null;
       let mediaType = null;
+      let mediaMime = null;
+      let mediaDataBase64 = null;
+      let mediaFilename = null;
       let isMedia = false;
 
       if (msgContent.conversation) {
@@ -243,15 +291,20 @@ async function connectToWhatsApp(code) {
       } else if (msgContent.imageMessage) {
         body = msgContent.imageMessage.caption || '📷 Image';
         isMedia = true; mediaType = 'image';
+        mediaMime = msgContent.imageMessage.mimetype || 'image/jpeg';
       } else if (msgContent.videoMessage) {
         body = msgContent.videoMessage.caption || '🎥 Video';
         isMedia = true; mediaType = 'video';
+        mediaMime = msgContent.videoMessage.mimetype || 'video/mp4';
       } else if (msgContent.audioMessage) {
         body = '🎵 Audio';
         isMedia = true; mediaType = 'audio';
+        mediaMime = msgContent.audioMessage.mimetype || 'audio/ogg; codecs=opus';
       } else if (msgContent.documentMessage) {
-        body = msgContent.documentMessage.fileName || '📄 Document';
+        mediaFilename = msgContent.documentMessage.fileName || 'document';
+        body = mediaFilename;
         isMedia = true; mediaType = 'document';
+        mediaMime = msgContent.documentMessage.mimetype || 'application/octet-stream';
       } else if (msgContent.buttonsResponseMessage?.selectedDisplayText) {
         body = msgContent.buttonsResponseMessage.selectedDisplayText;
       } else if (msgContent.listResponseMessage?.title) {
@@ -259,43 +312,71 @@ async function connectToWhatsApp(code) {
       } else if (msgContent.stickerMessage) {
         body = '🏷️ Sticker';
       } else {
-        continue; // Skip unsupported non-text control payloads instead of saving "[Message]"
+        continue;
+      }
+
+      // Download incoming media / voice note buffer (up to 4MB) so it plays & displays in Shepherd AI
+      if (isMedia) {
+        try {
+          const mediaBuffer = await downloadMediaMessage(
+            { key: msg.key, message: msgContent },
+            'buffer',
+            {},
+            { logger: pino({ level: 'silent' }), reuploadRequest: waSocket.updateMediaMessage }
+          );
+          if (mediaBuffer && mediaBuffer.length > 0 && mediaBuffer.length <= 4 * 1024 * 1024) {
+            mediaDataBase64 = mediaBuffer.toString('base64');
+            mediaUrl = `data:${mediaMime};base64,${mediaDataBase64}`;
+          }
+        } catch (dlErr) {
+          console.warn('[Bridge] Media download warning:', dlErr.message);
+        }
       }
 
       const replyJid = (altJid && altJid.includes('@s.whatsapp.net')) ? altJid : remoteJid;
-      console.log(`[Bridge] Incoming from ${phone || remoteJid} (jid=${remoteJid}): ${body.substring(0, 50)}`);
+      const senderDisplayName = isFromMe ? null : (msg.pushName || null);
+      console.log(`[Bridge] ${isFromMe ? 'Outgoing (phone)' : 'Incoming'} ${phone || remoteJid} (jid=${remoteJid}): ${body.substring(0, 50)}`);
+
+      // Save to backend first so we get a persistent media URL & DB ID
+      let savedMediaUrl = mediaUrl;
+      try {
+        const webhookRes = await axios.post(`${BACKEND_URL}/api/whatsapp/webhook`, {
+          phone: phone || remoteJid,
+          whatsapp_id: replyJid,
+          content: body,
+          contact_name: senderDisplayName,
+          pushname: senderDisplayName,
+          has_media: isMedia,
+          media_type: mediaType,
+          media_url: null,
+          media_data: mediaDataBase64,
+          media_mime: mediaMime,
+          media_filename: mediaFilename,
+          from_me: isFromMe,
+          message_id: msg.key?.id || null,
+          connection_code: connectionCode || process.env.CONNECTION_CODE || null
+        }, { timeout: 25000 });
+        if (webhookRes.data?.media_url) {
+          savedMediaUrl = `${BACKEND_URL}${webhookRes.data.media_url}`;
+        }
+      } catch (err) {
+        console.error('[Bridge] Webhook error:', err.message);
+      }
 
       broadcastToClients({
         type: 'incoming_message',
         from: replyJid,
         phone: phone || remoteJid,
         realPhone: phone || '',
-        contactName: msg.pushName || null,
-        pushname: msg.pushName || null,
+        contactName: senderDisplayName,
+        pushname: senderDisplayName,
         body,
         hasMedia: isMedia,
         mediaType,
-        mediaUrl,
+        mediaUrl: savedMediaUrl,
+        fromMe: isFromMe,
         timestamp: msg.messageTimestamp || Date.now() / 1000
       });
-
-      // Save to backend (include connection_code so backend routes strictly to this user's org)
-      try {
-        await axios.post(`${BACKEND_URL}/api/whatsapp/webhook`, {
-          phone: phone || remoteJid,
-          whatsapp_id: replyJid,
-          content: body,
-          contact_name: msg.pushName || null,
-          pushname: msg.pushName || null,
-          has_media: isMedia,
-          media_type: mediaType,
-          media_url: mediaUrl,
-          message_id: msg.key?.id || null,
-          connection_code: connectionCode || process.env.CONNECTION_CODE || null
-        });
-      } catch (err) {
-        console.error('[Bridge] Webhook error:', err.message);
-      }
     }
   });
 }
@@ -323,9 +404,26 @@ app.post('/api/connect', async (req, res) => {
   const { code } = req.body;
   if (!code) return res.status(400).json({ success: false, error: 'code required' });
   connectionCode = code;
+  if (bridgeStatus === 'connected' || bridgeStatus === 'qr_ready' || isConnecting) {
+    return res.json({ success: true, status: bridgeStatus });
+  }
   reconnectAttempts = 0;
   connectToWhatsApp(code).catch(err => console.error('[Bridge] Connect error:', err.message));
   res.json({ success: true });
+});
+
+app.post('/api/groups/sync-now', async (req, res) => {
+  try {
+    if (bridgeStatus !== 'connected' || !waSocket) {
+      return res.status(503).json({ success: false, error: 'Bridge is not connected to WhatsApp yet' });
+    }
+    const groupManager = require('./group-manager');
+    const result = await groupManager.syncGroups();
+    res.json({ success: true, ...(result || {}) });
+  } catch (err) {
+    console.error('[Bridge] Group sync error:', err.message);
+    res.status(500).json({ success: false, error: err.message || 'Group sync failed' });
+  }
 });
 
 app.post('/api/disconnect', async (req, res) => {
@@ -359,6 +457,7 @@ app.post('/api/send', async (req, res) => {
 
     console.log(`[Bridge] Sending to ${jid}: ${String(message).substring(0, 50)}`);
     const result = await waSocket.sendMessage(jid, { text: message });
+    if (result?.key?.id) trackSentMessageId(result.key.id);
     console.log('[Bridge] Sent! ID:', result?.key?.id);
     res.json({ success: true, messageId: result?.key?.id });
   } catch (err) {

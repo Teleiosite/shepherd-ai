@@ -385,13 +385,29 @@ function App() {
 
     const pollBackendData = async () => {
       try {
-        // 1. Poll Contacts
+        // 1. Poll Contacts (preserve recently-added local WebSocket contacts until backend returns them)
         const backendContacts = await storage.refreshContacts();
         setContacts(prev => {
-          const existingIds = new Set(prev.map(c => c.id));
-          const newContacts = backendContacts.filter(c => !existingIds.has(c.id));
-          if (newContacts.length === 0 && backendContacts.length === prev.length) return prev;
-          return backendContacts;
+          const backendPhones = new Set(
+            backendContacts.map(c => (c.phone || '').replace(/\D/g, '')).filter(p => p.length >= 7)
+          );
+          const backendWaIds = new Set(
+            backendContacts.map(c => (c as any).whatsappId).filter(Boolean)
+          );
+          const nowMs = Date.now();
+          const recentLocalOnly = prev.filter(c => {
+            if (backendContacts.some(bc => bc.id === c.id)) return false;
+            const cWaId = (c as any).whatsappId;
+            if (cWaId && backendWaIds.has(cWaId)) return false;
+            const cPhone = (c.phone || '').replace(/\D/g, '');
+            if (cPhone.length >= 7 && backendPhones.has(cPhone)) return false;
+            const joinedAt = new Date(c.joinDate || 0).getTime();
+            return (nowMs - joinedAt) < 60000;
+          });
+          if (recentLocalOnly.length === 0 && backendContacts.length === prev.length && backendContacts.every((bc, i) => prev[i]?.id === bc.id)) {
+            return prev;
+          }
+          return [...recentLocalOnly, ...backendContacts];
         });
 
         // 2. Poll Messages
@@ -897,15 +913,24 @@ function App() {
               ));
             }
 
+            const isFromMeMsg = Boolean(messageData.fromMe);
+            const mappedAttachmentType = messageData.mediaType?.includes('image')
+              ? 'image'
+              : messageData.mediaType?.includes('audio')
+              ? 'audio'
+              : messageData.mediaType?.includes('video')
+              ? 'video'
+              : 'file';
+
             const newLog: MessageLog = {
               id: uuidv4(),
               contactId: contact.id,
               content: messageData.body || '[No content]',
               timestamp: new Date((messageData.timestamp || Date.now() / 1000) * 1000).toISOString(),
-              status: MessageStatus.RESPONDED,
-              type: 'Inbound',
+              status: isFromMeMsg ? MessageStatus.SENT : MessageStatus.RESPONDED,
+              type: isFromMeMsg ? 'Outbound' : 'Inbound',
               attachment: messageData.hasMedia && messageData.mediaUrl ? {
-                type: messageData.mediaType?.includes('image') ? 'image' : 'file',
+                type: mappedAttachmentType as any,
                 url: messageData.mediaUrl,
                 name: 'attachment'
               } : undefined
@@ -920,24 +945,14 @@ function App() {
               hasAttachment: !!newLog.attachment
             });
 
-            setLogs(prev => {
-              console.log('📝 Previous logs count:', prev.length);
-              const updated = [newLog, ...prev];
-              console.log('✅ Updated logs count:', updated.length);
-              console.log('📊 This message should now appear in LiveChats for contact:', contact.name);
-              return updated;
-            });
+            setLogs(prev => [newLog, ...prev]);
 
-            if (Notification.permission === 'granted') {
+            if (!isFromMeMsg && Notification.permission === 'granted') {
               new Notification(`Message from ${contact.name}`, {
                 body: (messageData.body || '').substring(0, 100),
                 icon: '/vite.svg'
               });
             }
-
-            // ===== AI AGENT AUTO-REPLY FOR EXISTING CONTACT =====
-            const existingHistory = logs.filter(l => l.contactId === contact.id);
-            triggerAgentAutoReply(contact, messageData.body || '', [newLog, ...existingHistory]);
           } else {
             // Check one more time if contact already exists (avoid race condition)
             const alreadyExists = contactsRef.current.some(c => {
@@ -991,30 +1006,36 @@ function App() {
 
             setContacts(prev => [...prev, newContact]);
 
+            const isFromMeMsg = Boolean(messageData.fromMe);
+            const mappedAttachmentType = messageData.mediaType?.includes('image')
+              ? 'image'
+              : messageData.mediaType?.includes('audio')
+              ? 'audio'
+              : messageData.mediaType?.includes('video')
+              ? 'video'
+              : 'file';
+
             const newLog: MessageLog = {
               id: uuidv4(),
               contactId: newContactId,
               content: messageData.body || '[No content]',
               timestamp: new Date((messageData.timestamp || Date.now() / 1000) * 1000).toISOString(),
-              status: MessageStatus.RESPONDED,
-              type: 'Inbound',
+              status: isFromMeMsg ? MessageStatus.SENT : MessageStatus.RESPONDED,
+              type: isFromMeMsg ? 'Outbound' : 'Inbound',
               attachment: messageData.hasMedia && messageData.mediaUrl ? {
-                type: messageData.mediaType?.includes('image') ? 'image' : 'file',
+                type: mappedAttachmentType as any,
                 url: messageData.mediaUrl,
                 name: 'attachment'
               } : undefined
             };
             setLogs(prev => [newLog, ...prev]);
 
-            if (Notification.permission === 'granted') {
+            if (!isFromMeMsg && Notification.permission === 'granted') {
               new Notification(`New message from ${newContact.name}`, {
                 body: (messageData.body || '').substring(0, 100),
                 icon: '/vite.svg'
               });
             }
-
-            // ===== AI AGENT AUTO-REPLY FOR FIRST-TIME CONTACT =====
-            triggerAgentAutoReply(newContact, messageData.body || '', [newLog]);
           }
         },
         (status) => {

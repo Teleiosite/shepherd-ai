@@ -439,7 +439,8 @@ async def _async_trigger_reply(
     org_id: UUID,
     audio_media_id: Optional[str] = None,
     audio_mime_type: str = "audio/ogg",
-    whatsapp_message_id: Optional[str] = None
+    whatsapp_message_id: Optional[str] = None,
+    from_me: bool = False
 ):
     """Background task to run AI agent auto-reply so Meta webhook responds immediately."""
     from app.database import SessionLocal
@@ -499,7 +500,8 @@ async def process_received_message(
     allowed_org_ids: Optional[list] = None,
     audio_media_id: Optional[str] = None,
     audio_mime_type: str = "audio/ogg",
-    whatsapp_message_id: Optional[str] = None
+    whatsapp_message_id: Optional[str] = None,
+    from_me: bool = False
 ):
     # Deduplication check: ignore if this exact WhatsApp message ID was already received
     if whatsapp_message_id:
@@ -589,9 +591,9 @@ async def process_received_message(
     message_data = {
         "organization_id": org_id,
         "contact_id": contact.id,
-        "type": "Inbound",
+        "type": "Outbound" if from_me else "Inbound",
         "content": content,
-        "status": "Received",
+        "status": "Sent" if from_me else "Received",
         "whatsapp_message_id": whatsapp_message_id,
         "sent_at": datetime.utcnow(),
         "created_at": datetime.utcnow()
@@ -606,21 +608,21 @@ async def process_received_message(
     db.add(message)
     contact.updated_at = datetime.utcnow()
     db.commit()
-    logger.info(f"✅ Incoming message saved for contact {contact.name} (ID: {contact.id}) in organization {org_id}")
+    logger.info(f"✅ {'Outbound phone' if from_me else 'Incoming'} message saved for contact {contact.name} (ID: {contact.id}) in organization {org_id}")
 
-    # Trigger 24/7 Cloud AI Agent auto-reply in background as async task
-    # so Meta Webhook immediately gets HTTP 200 and never retries in a loop
-    import asyncio
-    asyncio.create_task(
-        _async_trigger_reply(
-            contact_id=contact.id,
-            content=content,
-            org_id=org_id,
-            audio_media_id=audio_media_id,
-            audio_mime_type=audio_mime_type,
-            whatsapp_message_id=whatsapp_message_id
+    # Trigger 24/7 Cloud AI Agent auto-reply in background ONLY for inbound customer messages
+    if not from_me:
+        import asyncio
+        asyncio.create_task(
+            _async_trigger_reply(
+                contact_id=contact.id,
+                content=content,
+                org_id=org_id,
+                audio_media_id=audio_media_id,
+                audio_mime_type=audio_mime_type,
+                whatsapp_message_id=whatsapp_message_id
+            )
         )
-    )
 
     return contact.id, message.id
 
@@ -832,6 +834,37 @@ async def whatsapp_incoming_webhook(
         final_has_media = has_media or body.get("has_media", False)
         final_media_type = media_type or body.get("media_type")
         final_media_url = media_url or body.get("media_url")
+        final_from_me = bool(body.get("from_me", False))
+
+        # Store uploaded bridge media binary in PostgreSQL if provided
+        media_data_b64 = body.get("media_data")
+        media_mime = body.get("media_mime") or "application/octet-stream"
+        media_filename = body.get("media_filename")
+        if media_data_b64 and not final_media_url:
+            try:
+                import base64, uuid as _uuid
+                clean_b64 = str(media_data_b64).split(",", 1)[-1]
+                raw_bytes = base64.b64decode(clean_b64)
+                media_uuid = str(_uuid.uuid4())
+                db.execute(
+                    text("""
+                        INSERT INTO bridge_media (id, organization_id, mime_type, filename, data)
+                        VALUES (:id, :org_id, :mime, :filename, :data)
+                    """),
+                    {
+                        "id": media_uuid,
+                        "org_id": str(bridge_org_id) if bridge_org_id else None,
+                        "mime": media_mime,
+                        "filename": media_filename,
+                        "data": raw_bytes
+                    }
+                )
+                db.commit()
+                final_media_url = f"/api/whatsapp/bridge-media/{media_uuid}"
+                final_has_media = True
+            except Exception as media_save_err:
+                logger.warning(f"⚠️ Failed to store bridge media: {media_save_err}")
+                db.rollback()
         
         if not final_phone:
             logger.warning("⚠️ Webhook received empty phone parameter")
@@ -849,13 +882,15 @@ async def whatsapp_incoming_webhook(
             media_url=final_media_url,
             db=db,
             org_id=bridge_org_id,
-            whatsapp_message_id=body_msg_id
+            whatsapp_message_id=body_msg_id,
+            from_me=final_from_me
         )
         return {
             "success": True, 
             "message": "Message received and saved from bridge",
             "contact_id": str(c_id),
-            "message_id": str(m_id)
+            "message_id": str(m_id),
+            "media_url": final_media_url
         }
         
     except Exception as e:
@@ -937,3 +972,21 @@ async def get_whatsapp_media(
     except Exception as e:
         logger.error(f"Error proxying media: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/bridge-media/{media_id}")
+async def get_bridge_media(
+    media_id: str,
+    db: Session = Depends(get_db)
+):
+    """Serve stored bridge media (voice notes, images, videos, documents)."""
+    row = db.execute(
+        text("SELECT data, mime_type, filename FROM bridge_media WHERE id = :id"),
+        {"id": media_id}
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Media not found")
+    headers = {}
+    if row[2]:
+        headers["Content-Disposition"] = f'inline; filename="{row[2]}"'
+    return Response(content=bytes(row[0]), media_type=row[1] or "application/octet-stream", headers=headers)

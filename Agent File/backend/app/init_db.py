@@ -159,6 +159,16 @@ def init_chat_tables():
     );
 
     CREATE INDEX IF NOT EXISTS idx_sessions_contact ON conversation_sessions(contact_id);
+
+    -- Create bridge_media table for storing incoming bridge audio/images/documents
+    CREATE TABLE IF NOT EXISTS bridge_media (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        organization_id UUID,
+        mime_type VARCHAR(150) NOT NULL DEFAULT 'application/octet-stream',
+        filename VARCHAR(255),
+        data BYTEA NOT NULL,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+    );
     CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON conversation_sessions(expires_at);
     """
     try:

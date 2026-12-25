@@ -10,6 +10,7 @@ let connectionCode = null;
 let pollingInterval = null;
 let clientSessionRef = null;
 let bridgeStatusRef = null;
+let trackSentIdRef = null;
 let groupManagerInitialized = false;
 
 // Track recently sent messages to prevent duplicates
@@ -17,9 +18,10 @@ const sentMessageIds = new Set();
 const SENT_MESSAGE_TTL = 60000; // Keep in cache for 1 minute
 
 // Initialize with references from bridge-core
-function initPolling(session, statusGetter) {
+function initPolling(session, statusGetter, trackSentId) {
     clientSessionRef = session;
     bridgeStatusRef = statusGetter;
+    trackSentIdRef = trackSentId || null;
 }
 
 // Start polling for pending messages
@@ -27,20 +29,24 @@ function startMessagePolling(code) {
     connectionCode = code;
     console.log('🔄 Starting message polling with code:', code);
 
-    // Initialize group manager if not already done
-    if (clientSessionRef && !groupManagerInitialized) {
-        console.log('👥 Initializing Group Manager...');
-        groupManager.initialize(clientSessionRef, BACKEND_URL, connectionCode);
-        groupManager.startPolling(10000); // Poll every 10 seconds
-        groupManagerInitialized = true;
+    // Initialize group manager safely (never block message polling)
+    try {
+        if (clientSessionRef && !groupManagerInitialized) {
+            console.log('👥 Initializing Group Manager...');
+            groupManager.initialize(clientSessionRef, BACKEND_URL, connectionCode);
+            groupManager.startPolling(10000); // Poll every 10 seconds
+            groupManagerInitialized = true;
+        }
+    } catch (groupErr) {
+        console.error('⚠️ Group Manager init error (continuing message polling):', groupErr.message);
     }
 
     // Poll immediately
-    setTimeout(() => pollPendingMessages(), 2000);
+    setTimeout(() => pollPendingMessages(), 1500);
 
-    // Then poll every 5 seconds
+    // Then poll every 4 seconds
     if (pollingInterval) clearInterval(pollingInterval);
-    pollingInterval = setInterval(pollPendingMessages, 5000);
+    pollingInterval = setInterval(pollPendingMessages, 4000);
 }
 
 async function pollPendingMessages() {
@@ -129,6 +135,9 @@ async function sendPendingMessage(msg) {
         }
 
         const sentMsgId = result?.key?.id || result?.id || null;
+        if (sentMsgId && typeof trackSentIdRef === 'function') {
+            trackSentIdRef(sentMsgId);
+        }
         console.log('✅ Message sent successfully!', sentMsgId);
 
         // Update status in backend

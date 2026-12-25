@@ -1,130 +1,114 @@
 /**
- * WhatsApp Group Management Module
+ * WhatsApp Group Management Module (Baileys Edition)
  * Handles group sync, member events, and group messaging
  */
 
 const axios = require('axios');
-const wppconnect = require('@wppconnect-team/wppconnect');
 
 let client = null;
 let BACKEND_URL = '';
 let CONNECTION_CODE = '';
 let syncRetryCount = 0;
+let pollingTimer = null;
+let listenersAttached = false;
 
 /**
  * Initialize group manager
  */
-function initialize(wppClient, backendUrl, connectionCode) {
-    client = wppClient;
+function initialize(waSocket, backendUrl, connectionCode) {
+    client = waSocket;
     BACKEND_URL = backendUrl;
     CONNECTION_CODE = connectionCode;
+    listenersAttached = false;
 
-    console.log('✅ Group Manager initialized');
+    console.log('✅ Group Manager initialized (Baileys)');
 
-    // Set up event listeners
-    setupEventListeners();
+    try {
+        setupEventListeners();
+    } catch (e) {
+        console.warn('⚠️ Group event listener setup warning:', e.message);
+    }
 
-    // Do initial sync - wait longer for WhatsApp to fully load
-    console.log('⏳ Waiting 30 seconds for WhatsApp to fully load all chats...');
+    // Initial sync shortly after WhatsApp connects
     setTimeout(() => {
-        syncGroups();
-    }, 30000); // Wait 30 seconds for WhatsApp to load
+        syncGroups().catch(err => console.error('Initial group sync error:', err.message));
+    }, 5000);
 }
 
 /**
- * Sync all groups with backend
+ * Sync all groups with backend using Baileys groupFetchAllParticipating
  */
 async function syncGroups() {
     try {
-        console.log('🔄 Syncing WhatsApp groups...');
+        if (!client || typeof client.groupFetchAllParticipating !== 'function') {
+            throw new Error('WhatsApp bridge is not connected yet');
+        }
 
-        // Use listChats instead of deprecated getAllGroups
-        const allChats = await client.listChats();
+        console.log('🔄 Syncing WhatsApp groups via Baileys...');
+        const participating = await client.groupFetchAllParticipating();
+        const groupList = Object.values(participating || {});
 
-        console.log(`📱 Total chats loaded: ${allChats.length}`);
+        console.log(`📊 Found ${groupList.length} groups in WhatsApp`);
 
-        // Robust group filter - check multiple properties
-        const groups = allChats.filter(chat => {
-            // Check if it's a group by multiple methods
-            const isGroupByFlag = chat.isGroup === true;
-            const isGroupByServer = chat.id && (chat.id.server === 'g.us' || chat.id._serialized?.includes('@g.us'));
-            const isGroupByKind = chat.kind === 'group';
-
-            return isGroupByFlag || isGroupByServer || isGroupByKind;
-        });
-
-        console.log(`📊 Found ${groups.length} groups in WhatsApp`);
-
-        // If 0 groups found and we haven't retried, wait and try again
-        if (groups.length === 0 && syncRetryCount < 2) {
+        if (groupList.length === 0 && syncRetryCount < 2) {
             syncRetryCount++;
-            console.log(`⚠️ No groups found. Retrying in 10 seconds... (Attempt ${syncRetryCount}/2)`);
-            setTimeout(() => syncGroups(), 10000);
-            return null;
+            console.log(`⚠️ No groups found yet. Retrying in 5s... (${syncRetryCount}/2)`);
+            setTimeout(() => syncGroups(), 5000);
+            return { synced: 0, new: 0, updated: 0 };
         }
 
-        // Reset retry counter on success
-        if (groups.length > 0) {
-            syncRetryCount = 0;
-        }
+        syncRetryCount = 0;
 
-        const groupData = groups.map(g => ({
-            whatsapp_group_id: g.id._serialized || g.id,
-            name: g.name || g.contact?.name || 'Unnamed Group',
-            description: g.description || null,
-            avatar_url: g.profilePicUrl || null,
-            member_count: g.participants ? g.participants.length : (g.groupMetadata?.participants?.length || 0)
+        const groupData = groupList.map(g => ({
+            whatsapp_group_id: g.id,
+            name: g.subject || 'Unnamed Group',
+            description: g.desc || null,
+            avatar_url: null,
+            member_count: Array.isArray(g.participants) ? g.participants.length : (g.size || 0)
         }));
 
         if (groupData.length === 0) {
-            console.log('📭 No group data to sync');
-            return null;
+            console.log('📭 No groups to sync');
+            return { synced: 0, new: 0, updated: 0 };
         }
 
         const response = await axios.post(
-            `${BACKEND_URL}/api/groups/sync?code=${CONNECTION_CODE}`,
-            { groups: groupData }
+            `${BACKEND_URL}/api/groups/sync?code=${encodeURIComponent(CONNECTION_CODE)}`,
+            { groups: groupData },
+            { timeout: 20000 }
         );
 
         console.log(`✅ Synced ${response.data.synced} groups (${response.data.new} new, ${response.data.updated} updated)`);
-
         return response.data;
     } catch (error) {
         console.error('❌ Error syncing groups:', error.message);
-        if (error.response) {
-            console.error('Response status:', error.response.status);
-            console.error('Response data:', error.response.data);
-        }
-        return null;
+        throw error;
     }
 }
 
 /**
- * Set up event listeners for group changes
+ * Set up Baileys event listeners for group participant changes
  */
 function setupEventListeners() {
-    if (!client) return;
+    if (!client || !client.ev || listenersAttached) return;
+    listenersAttached = true;
 
-    // Listen for participant changes
-    client.onParticipantsChanged(async (event) => {
+    client.ev.on('group-participants.update', async (event) => {
         try {
-            console.log('👥 Group participant event:', event.action, event.by);
+            const { id: groupId, participants, action } = event || {};
+            console.log('👥 Group participant event:', action, groupId);
 
-            if (event.action === 'add') {
-                // Someone joined
-                for (const newMember of event.who) {
-                    await handleMemberJoined(event.chatId, newMember);
+            if (action === 'add' && Array.isArray(participants)) {
+                for (const memberId of participants) {
+                    await handleMemberJoined(groupId, memberId);
                 }
-            } else if (event.action === 'remove') {
-                // Someone left or was removed
-                console.log(`👋 Member left: ${event.who}`);
             }
         } catch (error) {
-            console.error('❌ Error handling participant change:', error);
+            console.error('❌ Error handling participant change:', error.message);
         }
     });
 
-    console.log('👂 Group event listeners set up');
+    console.log('👂 Group event listeners set up (Baileys)');
 }
 
 /**
@@ -133,24 +117,20 @@ function setupEventListeners() {
 async function handleMemberJoined(groupId, memberId) {
     try {
         console.log(`🆕 New member ${memberId} joined group ${groupId}`);
+        const phone = String(memberId).replace('@s.whatsapp.net', '').replace('@c.us', '').replace('@lid', '').split(':')[0];
 
-        // Get member details
-        const contact = await client.getContact(memberId);
-        const phone = contact.id.user || memberId.replace('@c.us', '');
-
-        // Notify backend
         const response = await axios.post(
-            `${BACKEND_URL}/api/groups/${groupId}/members/joined?code=${CONNECTION_CODE}`,
+            `${BACKEND_URL}/api/groups/${encodeURIComponent(groupId)}/members/joined?code=${encodeURIComponent(CONNECTION_CODE)}`,
             {
                 whatsapp_id: memberId,
-                name: contact.pushname || contact.name || 'Unknown',
+                name: phone || 'Unknown',
                 phone: phone,
                 joined_at: new Date().toISOString()
-            }
+            },
+            { timeout: 10000 }
         );
 
         console.log(`✅ Backend notified: ${response.data.contact_created ? 'Contact created' : 'Existing contact'}`);
-
     } catch (error) {
         console.error('❌ Error handling member joined:', error.message);
     }
@@ -160,33 +140,32 @@ async function handleMemberJoined(groupId, memberId) {
  * Process welcome queue (send welcome messages to new members)
  */
 async function processWelcomeQueue() {
+    if (!client || !CONNECTION_CODE) return;
     try {
         const { data: welcomes } = await axios.get(
-            `${BACKEND_URL}/api/groups/welcome-queue?code=${CONNECTION_CODE}`
+            `${BACKEND_URL}/api/groups/welcome-queue?code=${encodeURIComponent(CONNECTION_CODE)}`,
+            { timeout: 10000 }
         );
 
-        if (welcomes.length === 0) return;
-
+        if (!Array.isArray(welcomes) || welcomes.length === 0) return;
         console.log(`📬 Processing ${welcomes.length} welcome messages`);
 
         for (const welcome of welcomes) {
             try {
-                // Format phone number
-                const chatId = welcome.phone.includes('@') ? welcome.phone : `${welcome.phone}@c.us`;
+                let chatId = welcome.phone.includes('@')
+                    ? welcome.phone
+                    : `${String(welcome.phone).replace(/\D/g, '')}@s.whatsapp.net`;
 
-                // Send welcome message
-                await client.sendText(chatId, welcome.message);
-
+                await client.sendMessage(chatId, { text: welcome.message });
                 console.log(`✅ Sent welcome to ${welcome.phone} (${welcome.group_name})`);
 
-                // Mark as sent
                 await axios.post(
-                    `${BACKEND_URL}/api/groups/welcome-queue/${welcome.id}/sent?code=${CONNECTION_CODE}`
+                    `${BACKEND_URL}/api/groups/welcome-queue/${welcome.id}/sent?code=${encodeURIComponent(CONNECTION_CODE)}`,
+                    {},
+                    { timeout: 10000 }
                 );
 
-                // Delay to avoid rate limits
                 await new Promise(resolve => setTimeout(resolve, 3000));
-
             } catch (error) {
                 console.error(`❌ Error sending welcome to ${welcome.phone}:`, error.message);
             }
@@ -202,45 +181,39 @@ async function processWelcomeQueue() {
  * Process pending group messages (broadcasts)
  */
 async function processGroupMessages() {
+    if (!client || !CONNECTION_CODE) return;
     try {
         const { data: messages } = await axios.get(
-            `${BACKEND_URL}/api/groups/messages/pending?code=${CONNECTION_CODE}`
+            `${BACKEND_URL}/api/groups/messages/pending?code=${encodeURIComponent(CONNECTION_CODE)}`,
+            { timeout: 10000 }
         );
 
-        if (messages.length === 0) return;
-
+        if (!Array.isArray(messages) || messages.length === 0) return;
         console.log(`📤 Processing ${messages.length} group messages`);
 
         for (const msg of messages) {
             try {
-                // Send to group
-                await client.sendText(msg.group_id, msg.content);
+                const groupJid = msg.group_id.includes('@') ? msg.group_id : `${msg.group_id}@g.us`;
+                await client.sendMessage(groupJid, { text: msg.content });
 
-                console.log(`✅ Sent message to group ${msg.group_id}`);
+                console.log(`✅ Sent message to group ${groupJid}`);
 
-                // Update status
                 await axios.post(
-                    `${BACKEND_URL}/api/groups/messages/${msg.id}/status?code=${CONNECTION_CODE}`,
-                    {
-                        status: 'sent',
-                        sent_at: new Date().toISOString()
-                    }
+                    `${BACKEND_URL}/api/groups/messages/${msg.id}/status?code=${encodeURIComponent(CONNECTION_CODE)}`,
+                    { status: 'sent', sent_at: new Date().toISOString() },
+                    { timeout: 10000 }
                 );
 
-                // Delay to avoid rate limits
                 await new Promise(resolve => setTimeout(resolve, 3000));
-
             } catch (error) {
                 console.error(`❌ Error sending group message:`, error.message);
-
-                // Mark as failed
-                await axios.post(
-                    `${BACKEND_URL}/api/groups/messages/${msg.id}/status?code=${CONNECTION_CODE}`,
-                    {
-                        status: 'failed',
-                        error_message: error.message
-                    }
-                );
+                try {
+                    await axios.post(
+                        `${BACKEND_URL}/api/groups/messages/${msg.id}/status?code=${encodeURIComponent(CONNECTION_CODE)}`,
+                        { status: 'failed', error_message: error.message },
+                        { timeout: 10000 }
+                    );
+                } catch {}
             }
         }
     } catch (error) {
@@ -255,8 +228,8 @@ async function processGroupMessages() {
  */
 function startPolling(intervalMs = 10000) {
     console.log(`🔄 Starting group polling (every ${intervalMs / 1000}s)`);
-
-    setInterval(async () => {
+    if (pollingTimer) clearInterval(pollingTimer);
+    pollingTimer = setInterval(async () => {
         await processWelcomeQueue();
         await processGroupMessages();
     }, intervalMs);

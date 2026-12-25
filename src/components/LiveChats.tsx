@@ -503,7 +503,18 @@ const LiveChats: React.FC<LiveChatsProps> = ({
                   <div className="flex justify-between items-center">
                     <p className="text-xs text-slate-500 truncate">
                       {lastMsg ? (
-                        lastMsg.attachment ? <span className="flex items-center gap-1"><ImageIcon size={12} /> Photo</span> : lastMsg.content
+                        lastMsg.attachment ? (
+                          <span className="flex items-center gap-1">
+                            <ImageIcon size={12} />{' '}
+                            {lastMsg.attachment.type === 'audio'
+                              ? 'Voice note'
+                              : lastMsg.attachment.type === 'video'
+                              ? 'Video'
+                              : lastMsg.attachment.type === 'image'
+                              ? 'Photo'
+                              : 'Document'}
+                          </span>
+                        ) : lastMsg.content
                       ) : <span className="italic opacity-50">No messages yet</span>}
                     </p>
                     {unread > 0 && (
@@ -612,7 +623,29 @@ const LiveChats: React.FC<LiveChatsProps> = ({
                           </div>
                         )}
 
-                        {msg.attachment && msg.attachment.type !== 'image' && !isEditing && (
+                        {msg.attachment && (msg.attachment.type as string) === 'audio' && !isEditing && (
+                          <div className="mb-1.5">
+                            <audio
+                              controls
+                              preload="metadata"
+                              src={msg.attachment.url}
+                              className="w-full min-w-[220px] max-w-[280px] h-10"
+                            />
+                          </div>
+                        )}
+
+                        {msg.attachment && (msg.attachment.type as string) === 'video' && !isEditing && (
+                          <div className="-mx-1 -mt-1 mb-2">
+                            <video
+                              controls
+                              preload="metadata"
+                              src={msg.attachment.url}
+                              className="rounded-lg max-h-60 w-full"
+                            />
+                          </div>
+                        )}
+
+                        {msg.attachment && !['image', 'audio', 'video'].includes(msg.attachment.type as string) && !isEditing && (
                           <a
                             href={msg.attachment.url}
                             target="_blank"
@@ -621,7 +654,7 @@ const LiveChats: React.FC<LiveChatsProps> = ({
                           >
                             <Paperclip size={18} />
                             <span className="font-medium underline decoration-dotted truncate max-w-[200px]">
-                              View Attachment
+                              {msg.attachment.name && msg.attachment.name !== 'attachment' ? msg.attachment.name : 'View Attachment'}
                             </span>
                           </a>
                         )}
