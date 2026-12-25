@@ -120,6 +120,19 @@ let waSocket = null;
 let connectionCode = null;
 let reconnectAttempts = 0;
 let isConnecting = false;
+let flushTimer = null;
+let msgFlushTimeout = null;
+
+function forceFlushEvents(reason) {
+  try {
+    if (waSocket?.ev && typeof waSocket.ev.flush === 'function') {
+      const flushed = waSocket.ev.flush(true);
+      if (flushed && reason) {
+        bridgeLog('EV_FLUSH', reason);
+      }
+    }
+  } catch (e) {}
+}
 
 // Track message IDs sent by Shepherd AI (via /api/send or bridge-polling) so fromMe doesn't duplicate them
 const sentByBridgeIds = new Set();
@@ -224,6 +237,7 @@ async function connectToWhatsApp(code) {
       maxMsgRetryCount: 3,
       markOnlineOnConnect: false,
       syncFullHistory: false,
+      fireInitQueries: false,
     });
   } finally {
     isConnecting = false;
@@ -245,6 +259,10 @@ async function connectToWhatsApp(code) {
             recipient_pn: a.recipient_pn, participant: a.participant, notify: a.notify,
             offline: a.offline, type: a.type, category: a.category, t: a.t
           });
+          // Force-flush Baileys event buffer shortly after message stanza arrives
+          // (fixes Baileys 6.6.0 stalling indefinitely when creds.myAppStateKeyId is empty)
+          if (msgFlushTimeout) clearTimeout(msgFlushTimeout);
+          msgFlushTimeout = setTimeout(() => forceFlushEvents('after_cb_message'), 450);
         }
       } catch (e) {}
     });
@@ -271,7 +289,11 @@ async function connectToWhatsApp(code) {
 
   // Connection state changes
   waSocket.ev.on('connection.update', async (update) => {
-    const { connection, lastDisconnect, qr } = update;
+    const { connection, lastDisconnect, qr, receivedPendingNotifications } = update;
+
+    if (receivedPendingNotifications) {
+      setTimeout(() => forceFlushEvents('pending_notifications'), 300);
+    }
 
     if (qr) {
       console.log('[Bridge] QR code received! Generating image...');
@@ -315,6 +337,14 @@ async function connectToWhatsApp(code) {
       polling.initPolling(waSocket, () => bridgeStatus, trackSentMessageId);
       polling.startPolling(connectionCode);
       console.log('[Bridge] Message polling started');
+
+      // Periodically force-flush Baileys event buffer so incoming messages are never stuck
+      // when creds.myAppStateKeyId is empty in Baileys 6.6.0
+      if (flushTimer) clearInterval(flushTimer);
+      setTimeout(() => forceFlushEvents('after_open'), 800);
+      flushTimer = setInterval(() => {
+        if (bridgeStatus === 'connected') forceFlushEvents();
+      }, 2000);
     }
 
     if (connection === 'close') {
