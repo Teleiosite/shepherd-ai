@@ -84,6 +84,7 @@ async function connectToWhatsApp(code) {
   bridgeStatus = 'connecting';
   broadcastToClients({ type: 'status', status: 'connecting' });
 
+  let state, saveCreds;
   try {
     if (waSocket) {
       try {
@@ -98,7 +99,9 @@ async function connectToWhatsApp(code) {
       fs.mkdirSync(AUTH_STATE_DIR, { recursive: true });
     }
 
-    const { state, saveCreds } = await useMultiFileAuthState(AUTH_STATE_DIR);
+    const authResult = await useMultiFileAuthState(AUTH_STATE_DIR);
+    state = authResult.state;
+    saveCreds = authResult.saveCreds;
 
     // Race version fetch with a 2.5s timeout so QR appears fast
     let baileysVersion = [2, 3000, 1043857760];
