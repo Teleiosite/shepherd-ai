@@ -274,8 +274,19 @@ async function connectToWhatsApp(code) {
       if (msgContent.documentWithCaptionMessage?.message) msgContent = msgContent.documentWithCaptionMessage.message;
       if (msgContent.editedMessage?.message) msgContent = msgContent.editedMessage.message;
 
-      // Ignore non-chat system/protocol events
-      if (msgContent.protocolMessage || msgContent.senderKeyDistributionMessage || msgContent.reactionMessage) {
+      // Ignore pure non-chat protocol/reaction events only when no message body/media is present
+      const hasActualContent = Boolean(
+        msgContent.conversation ||
+        msgContent.extendedTextMessage?.text ||
+        msgContent.imageMessage ||
+        msgContent.videoMessage ||
+        msgContent.audioMessage ||
+        msgContent.documentMessage ||
+        msgContent.buttonsResponseMessage?.selectedDisplayText ||
+        msgContent.listResponseMessage?.title ||
+        msgContent.stickerMessage
+      );
+      if (!hasActualContent) {
         continue;
       }
 
@@ -362,8 +373,20 @@ async function connectToWhatsApp(code) {
         if (webhookRes.data?.media_url) {
           savedMediaUrl = `${BACKEND_URL}${webhookRes.data.media_url}`;
         }
+        try {
+          fs.appendFileSync(
+            path.join(__dirname, 'tokens', 'bridge.log'),
+            `[${new Date().toISOString()}] OK ${isFromMe ? 'OUT' : 'IN'} phone=${phone} jid=${replyJid} contact=${webhookRes.data?.contact_id}\n`
+          );
+        } catch {}
       } catch (err) {
         console.error('[Bridge] Webhook error:', err.message);
+        try {
+          fs.appendFileSync(
+            path.join(__dirname, 'tokens', 'bridge.log'),
+            `[${new Date().toISOString()}] ERR ${err.message} ${err.response?.status || ''}\n`
+          );
+        } catch {}
       }
 
       broadcastToClients({
