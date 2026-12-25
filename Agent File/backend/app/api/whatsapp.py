@@ -542,9 +542,9 @@ async def process_received_message(
         org_id = contact.organization_id
         contact.updated_at = datetime.utcnow()
         logger.info(f"👤 Found existing contact {contact.name} in organization {contact.organization_id}")
-    else:
-        # 2. For a brand new contact, route to the primary active organization
-        # (the one with active users and existing contacts, e.g. Seye's workspace)
+    elif not org_id:
+        # 2. Only when org_id was NOT explicitly resolved (e.g. unauthenticated legacy webhook),
+        # route a brand new contact to the primary active organization
         primary_org_row = db.execute(text("""
             SELECT o.id 
             FROM organizations o
@@ -560,7 +560,7 @@ async def process_received_message(
             org_id = primary_org_row[0]
         elif allowed_org_ids:
             org_id = allowed_org_ids[0]
-        elif not org_id:
+        else:
             fallback_row = db.execute(text("SELECT id FROM organizations ORDER BY created_at DESC LIMIT 1")).fetchone()
             if fallback_row:
                 org_id = fallback_row[0]

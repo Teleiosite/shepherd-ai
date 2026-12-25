@@ -15,15 +15,104 @@ const polling = require('./bridge-polling');
 // ─── Global error guards ────────────────────────────────────────
 process.on('uncaughtException', (err) => {
   console.error('[Bridge] Uncaught Exception:', err.message || err);
+  bridgeLog('UNCAUGHT_EXCEPTION', err.stack || err.message || String(err));
 });
 process.on('unhandledRejection', (reason) => {
   console.error('[Bridge] Unhandled Rejection:', reason?.message || reason);
+  bridgeLog('UNHANDLED_REJECTION', reason?.stack || reason?.message || String(reason));
 });
 
 const BACKEND_URL = 'https://shepherd-ai-backend.onrender.com';
 const PORT = 3001;
 const WS_PORT = 3002;
-const AUTH_STATE_DIR = path.join(__dirname, 'tokens', 'auth_state');
+const TOKENS_DIR = path.join(__dirname, 'tokens');
+const AUTH_STATE_DIR = path.join(TOKENS_DIR, 'auth_state');
+const LOG_FILE = path.join(TOKENS_DIR, 'bridge.log');
+const LID_MAP_FILE = path.join(TOKENS_DIR, 'lid_map.json');
+
+function bridgeLog(...args) {
+  try {
+    if (!fs.existsSync(TOKENS_DIR)) fs.mkdirSync(TOKENS_DIR, { recursive: true });
+    const msg = args.map(a => {
+      if (typeof a === 'string') return a;
+      if (a instanceof Error) return `${a.message}`;
+      try { return JSON.stringify(a); } catch { return String(a); }
+    }).join(' ');
+    const line = `[${new Date().toISOString()}] ${msg}\n`;
+    fs.appendFileSync(LOG_FILE, line);
+    // Keep log bounded (~250KB)
+    try {
+      const stat = fs.statSync(LOG_FILE);
+      if (stat.size > 256 * 1024) {
+        const content = fs.readFileSync(LOG_FILE, 'utf8');
+        fs.writeFileSync(LOG_FILE, content.slice(-128 * 1024));
+      }
+    } catch {}
+  } catch {}
+}
+
+// Persistent LID -> phone mapping cache (for Baileys 6.6.0 which strips sender_pn on decode)
+let lidToPhoneMap = {};
+try {
+  if (fs.existsSync(LID_MAP_FILE)) {
+    lidToPhoneMap = JSON.parse(fs.readFileSync(LID_MAP_FILE, 'utf8')) || {};
+  }
+} catch {}
+
+function saveLidMapping(lid, pnJid) {
+  if (!lid || !pnJid) return;
+  const lidKey = String(lid).split('@')[0].split(':')[0].replace(/\D/g, '');
+  const pnDigits = String(pnJid).split('@')[0].split(':')[0].replace(/\D/g, '');
+  if (!lidKey || !pnDigits || pnDigits.length < 7) return;
+  if (String(lid).includes('@lid') && !String(pnJid).includes('@lid')) {
+    if (lidToPhoneMap[lidKey] !== pnDigits) {
+      lidToPhoneMap[lidKey] = pnDigits;
+      try {
+        if (!fs.existsSync(TOKENS_DIR)) fs.mkdirSync(TOKENS_DIR, { recursive: true });
+        fs.writeFileSync(LID_MAP_FILE, JSON.stringify(lidToPhoneMap, null, 2));
+      } catch {}
+      bridgeLog('LID_MAP', `${lidKey} -> ${pnDigits}`);
+    }
+  }
+}
+
+function lookupPhoneForLid(lid) {
+  const lidKey = String(lid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+  return lidKey ? lidToPhoneMap[lidKey] || null : null;
+}
+
+// Deduplicate processed incoming/outgoing message IDs
+const processedMsgIds = new Set();
+function markMsgProcessed(id) {
+  if (!id) return false;
+  if (processedMsgIds.has(id)) return true;
+  processedMsgIds.add(id);
+  setTimeout(() => processedMsgIds.delete(id), 300000);
+  return false;
+}
+
+// Safe logger compatible with any Baileys/pino version
+function createBaileysLogger() {
+  const loggerObj = {
+    level: 'warn',
+    trace() {},
+    debug() {},
+    info() {},
+    warn(obj, msg) {
+      if (typeof obj === 'string') bridgeLog('BAILEYS_WARN', obj);
+      else bridgeLog('BAILEYS_WARN', msg || '', obj?.err?.message || obj?.message || obj || '');
+    },
+    error(obj, msg) {
+      if (typeof obj === 'string') bridgeLog('BAILEYS_ERR', obj);
+      else bridgeLog('BAILEYS_ERR', msg || '', obj?.err?.message || obj?.message || obj?.key || obj || '');
+    },
+    fatal(obj, msg) {
+      bridgeLog('BAILEYS_FATAL', msg || '', obj?.err?.message || obj || '');
+    },
+    child() { return loggerObj; }
+  };
+  return loggerObj;
+}
 
 let latestQR = null;
 let bridgeStatus = 'initializing';
@@ -118,8 +207,9 @@ async function connectToWhatsApp(code) {
       console.log('[Bridge] Using fast fallback Baileys version:', baileysVersion.join('.'));
     }
 
-    // Silent logger
-    const logger = pino({ level: 'silent' });
+    // File-logging safe logger so we can diagnose any decryption/protocol warnings
+    const logger = createBaileysLogger();
+    bridgeLog('CONNECTING', `attempt=${reconnectAttempts} code=${connectionCode} version=${baileysVersion.join('.')}`);
 
     waSocket = makeWASocket({
       version: baileysVersion,
@@ -138,6 +228,43 @@ async function connectToWhatsApp(code) {
   } finally {
     isConnecting = false;
   }
+
+  // Capture raw WhatsApp message stanzas to log delivery & cache LID -> phone mappings
+  if (waSocket.ws && typeof waSocket.ws.on === 'function') {
+    waSocket.ws.on('CB:message', (node) => {
+      try {
+        const a = node?.attrs || {};
+        if (a.from && a.sender_pn) saveLidMapping(a.from, a.sender_pn);
+        if (a.sender_lid && a.sender_pn) saveLidMapping(a.sender_lid, a.sender_pn);
+        if (a.participant && a.participant_pn) saveLidMapping(a.participant, a.participant_pn);
+        if (a.recipient && a.recipient_pn) saveLidMapping(a.recipient, a.recipient_pn);
+        if (a.from && a.from.includes('@s.whatsapp.net') && a.sender_lid) saveLidMapping(a.sender_lid, a.from);
+        if (a.from !== 'status@broadcast' && !String(a.from || '').endsWith('@g.us')) {
+          bridgeLog('RAW_CB_MSG', {
+            id: a.id, from: a.from, recipient: a.recipient, sender_pn: a.sender_pn,
+            recipient_pn: a.recipient_pn, participant: a.participant, notify: a.notify,
+            offline: a.offline, type: a.type, category: a.category, t: a.t
+          });
+        }
+      } catch (e) {}
+    });
+  }
+
+  waSocket.ev.on('chats.phoneNumberShare', ({ lid, jid }) => {
+    saveLidMapping(lid, jid);
+  });
+
+  waSocket.ev.on('contacts.upsert', (contacts) => {
+    for (const c of contacts || []) {
+      if (c?.lid && c?.id) saveLidMapping(c.lid, c.id);
+    }
+  });
+
+  waSocket.ev.on('contacts.update', (updates) => {
+    for (const c of updates || []) {
+      if (c?.lid && c?.id) saveLidMapping(c.lid, c.id);
+    }
+  });
 
   // Save credentials on update
   waSocket.ev.on('creds.update', saveCreds);
@@ -172,6 +299,7 @@ async function connectToWhatsApp(code) {
 
     if (connection === 'open') {
       console.log('[Bridge] WhatsApp connected!');
+      bridgeLog('CONNECTED', `me=${waSocket?.user?.id || 'unknown'} code=${connectionCode}`);
       latestQR = null;
       bridgeStatus = 'connected';
       reconnectAttempts = 0;
@@ -194,6 +322,7 @@ async function connectToWhatsApp(code) {
       const isRegistered = state?.creds?.registered;
 
       console.log(`[Bridge] Connection closed. Status: ${statusCode}, registered: ${isRegistered}`);
+      bridgeLog('CLOSED', `statusCode=${statusCode} registered=${isRegistered} err=${lastDisconnect?.error?.message || ''}`);
       bridgeStatus = 'disconnected';
       broadcastToClients({ type: 'status', status: 'disconnected', code: statusCode });
 
@@ -225,21 +354,53 @@ async function connectToWhatsApp(code) {
 
   // Incoming & outgoing (fromMe) messages
   waSocket.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (type !== 'notify') return;
+    bridgeLog('UPSERT', `type=${type} count=${messages?.length || 0}`);
+    const nowSec = Math.floor(Date.now() / 1000);
 
     for (const msg of messages) {
-      const remoteJid = msg.key.remoteJid;
+      const remoteJid = msg.key?.remoteJid;
+      const rawMsgId = msg.key?.id;
+      const msgTs = Number(msg.messageTimestamp || nowSec);
+      const stubType = msg.messageStubType;
+      const stubParams = msg.messageStubParameters;
+      const rawKeys = msg.message ? Object.keys(msg.message) : [];
+
       if (!remoteJid || remoteJid === 'status@broadcast') continue;
       if (remoteJid.endsWith('@g.us')) continue; // skip groups
 
-      const isFromMe = Boolean(msg.key.fromMe);
-      if (isFromMe && msg.key?.id && sentByBridgeIds.has(msg.key.id)) {
-        // Already sent by Shepherd AI via bridge — skip echo
+      bridgeLog('UPSERT_MSG', {
+        type, id: rawMsgId, remoteJid, fromMe: Boolean(msg.key?.fromMe),
+        ts: msgTs, ageSec: nowSec - msgTs, keys: rawKeys,
+        stubType, stubParams, pushName: msg.pushName || null
+      });
+
+      // Accept real-time 'notify' messages and recent 'append' messages (within 10 min)
+      if (type !== 'notify') {
+        if (type === 'append' && Math.abs(nowSec - msgTs) <= 600) {
+          bridgeLog('APPEND_ACCEPTED', `id=${rawMsgId} ageSec=${nowSec - msgTs}`);
+        } else {
+          continue;
+        }
+      }
+
+      if (rawMsgId && markMsgProcessed(rawMsgId)) {
+        bridgeLog('SKIP_DUP', `id=${rawMsgId}`);
         continue;
       }
 
-      // Resolve real phone number (handle @lid multi-device JIDs)
+      const isFromMe = Boolean(msg.key.fromMe);
+      if (isFromMe && rawMsgId && sentByBridgeIds.has(rawMsgId)) {
+        // Already sent by Shepherd AI via bridge — skip echo
+        bridgeLog('SKIP_ECHO', `id=${rawMsgId}`);
+        continue;
+      }
+
+      // Resolve real phone number (handle @lid multi-device JIDs via live cache, Baileys API, or auth_state)
       let altJid = msg.key.remoteJidAlt || msg.key.senderPn || '';
+      if (!altJid && remoteJid.endsWith('@lid')) {
+        const cachedPn = lookupPhoneForLid(remoteJid);
+        if (cachedPn) altJid = `${cachedPn}@s.whatsapp.net`;
+      }
       if (!altJid && remoteJid.endsWith('@lid')) {
         try {
           if (waSocket.signalRepository?.lidMapping?.getPNForLID) {
@@ -265,14 +426,19 @@ async function connectToWhatsApp(code) {
         .split(':')[0]
         .replace(/\D/g, '');
 
-      // Unwrap ephemeral / viewOnce / edited message containers
+      // Unwrap ephemeral / viewOnce / edited / deviceSent message containers
       let msgContent = msg.message;
-      if (!msgContent) continue;
+      if (!msgContent) {
+        bridgeLog('SKIP_EMPTY_MSG', `id=${rawMsgId} stubType=${stubType} stubParams=${JSON.stringify(stubParams)}`);
+        continue;
+      }
+      if (msgContent.deviceSentMessage?.message) msgContent = msgContent.deviceSentMessage.message;
       if (msgContent.ephemeralMessage?.message) msgContent = msgContent.ephemeralMessage.message;
       if (msgContent.viewOnceMessage?.message) msgContent = msgContent.viewOnceMessage.message;
       if (msgContent.viewOnceMessageV2?.message) msgContent = msgContent.viewOnceMessageV2.message;
       if (msgContent.documentWithCaptionMessage?.message) msgContent = msgContent.documentWithCaptionMessage.message;
       if (msgContent.editedMessage?.message) msgContent = msgContent.editedMessage.message;
+      if (msgContent.associatedChildMessage?.message) msgContent = msgContent.associatedChildMessage.message;
 
       // Ignore pure non-chat protocol/reaction events only when no message body/media is present
       const hasActualContent = Boolean(
@@ -287,6 +453,7 @@ async function connectToWhatsApp(code) {
         msgContent.stickerMessage
       );
       if (!hasActualContent) {
+        bridgeLog('SKIP_NO_CONTENT', `id=${rawMsgId} unwrappedKeys=${JSON.stringify(Object.keys(msgContent))}`);
         continue;
       }
 
@@ -419,7 +586,17 @@ function clearAuthState() {
 
 // ─── REST Endpoints ────────────────────────────────────────────
 app.get('/api/status', (req, res) => {
-  res.json({ status: bridgeStatus, wsPort: WS_PORT });
+  res.json({ status: bridgeStatus, wsPort: WS_PORT, code: connectionCode || null });
+});
+
+app.get('/api/logs', (req, res) => {
+  try {
+    if (!fs.existsSync(LOG_FILE)) return res.json({ lines: [] });
+    const lines = fs.readFileSync(LOG_FILE, 'utf8').trim().split('\n').slice(-100);
+    res.json({ lines });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 app.get('/api/qr', (req, res) => {
