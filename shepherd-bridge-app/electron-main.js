@@ -303,6 +303,20 @@ ipcMain.handle('check-status', async () => {
 
 ipcMain.handle('stop-bridge', async () => {
     killBridge();
+    await freePort(3001);
+    await freePort(3002);
+    if (mainWindow) {
+        mainWindow.webContents.send('bridge-status', { status: 'stopped' });
+    }
+    return { success: true };
+});
+
+ipcMain.handle('quit-app', async () => {
+    app.isQuitting = true;
+    killBridge();
+    await freePort(3001);
+    await freePort(3002);
+    app.quit();
     return { success: true };
 });
 

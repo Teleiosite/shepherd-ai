@@ -424,6 +424,28 @@
         }
         .stat-value.green { color: var(--green); }
 
+        .btn-danger {
+            width: 100%;
+            padding: 12px;
+            border: 1px solid #fecaca;
+            border-radius: 10px;
+            background: #fef2f2;
+            color: #dc2626;
+            font-size: 13px; font-weight: 700;
+            font-family: inherit;
+            cursor: pointer;
+            transition: all 0.2s;
+            margin-top: 10px;
+        }
+        .btn-danger:hover {
+            background: #fee2e2;
+            border-color: #fca5a5;
+        }
+        .btn-danger:disabled {
+            opacity: 0.6;
+            cursor: not-allowed;
+        }
+
         /* ─── Footer ─── */
         .footer {
             background: var(--white);
@@ -538,6 +560,10 @@
                             <div class="phone-step-text">Tap <strong>Link a Device</strong> and scan the QR code</div>
                         </div>
                     </div>
+
+                    <button class="btn-danger" onclick="forceStopBridge(this)">
+                        Force Stop &amp; Quit Bridge
+                    </button>
                 </div>
             </div>
         </div>
@@ -571,6 +597,9 @@
 
             <button class="btn-secondary" onclick="minimizeToTray()">
                 Minimize to System Tray
+            </button>
+            <button class="btn-danger" onclick="forceStopBridge(this)">
+                Force Stop &amp; Quit Bridge
             </button>
         </div>
 

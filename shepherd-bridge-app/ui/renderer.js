@@ -129,6 +129,25 @@ function minimizeToTray() {
     window.electronAPI.minimize();
 }
 
+async function forceStopBridge(btn) {
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Stopping bridge...';
+    }
+    stopQRFallbackPoll();
+    try {
+        await window.electronAPI.quitApp();
+    } catch (e) {
+        await window.electronAPI.stopBridge().catch(() => {});
+        showStep('step-code');
+        setStatus('disconnected', 'Stopped');
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = 'Force Stop & Quit Bridge';
+        }
+    }
+}
+
 // Enter key support
 document.addEventListener('DOMContentLoaded', () => {
     const input = document.getElementById('connectionCode');

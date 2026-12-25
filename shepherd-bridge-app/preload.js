@@ -11,6 +11,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
     // Stop bridge
     stopBridge: () => ipcRenderer.invoke('stop-bridge'),
 
+    // Force stop bridge and quit app completely
+    quitApp: () => ipcRenderer.invoke('quit-app'),
+
     // Listen for QR code pushed from main process
     onQRReceived: (callback) => {
         ipcRenderer.on('qr-received', (event, data) => callback(data));
